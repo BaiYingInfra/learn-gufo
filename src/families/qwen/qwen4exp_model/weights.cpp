@@ -29,6 +29,8 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
@@ -170,8 +172,8 @@ struct Binder {
                         GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
-    const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
+    const auto down_types = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
+                             GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -250,12 +252,15 @@ struct Binder {
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
                    {GgmlType::kF32});
+    const auto gate_up_types = {
+        GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ5_1,  GgmlType::kQ8_0,
+        GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kIQ4_XS};
     l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
-                          c.num_experts, experts);
+                          c.num_experts, gate_up_types);
     l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
-                        c.num_experts, experts);
+                        c.num_experts, gate_up_types);
     l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
-                          c.num_experts, experts);
+                          c.num_experts, down_types);
     l.shexp_gate_inp =
         Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, {GgmlType::kF32});
     l.shexp_gate =
@@ -310,9 +315,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
-                       {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+  w.token_embd =
+      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
+            {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ5_K,
+             GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output =
       b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
   if (w.output.empty()) {

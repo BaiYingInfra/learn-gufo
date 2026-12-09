@@ -393,6 +393,10 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
                               K, T, E, U, stream_);
   } else {
     switch (w.type) {
+      case GgmlType::kIQ4_XS:
+        rc = qwen4exp_mmq_iq4_xs_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                         stream_);
+        break;
       case GgmlType::kQ4_K:
         rc = qwen4exp_mmq_q4_K_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                        stream_);
@@ -1795,7 +1799,10 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
                     l.ffn_down_exps.type == GgmlType::kQ8_0;
   return ExpertMatrixRows(n_tokens) &&
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-          l.ffn_gate_exps.type == GgmlType::kQ5_K || q8_0) &&
+          l.ffn_gate_exps.type == GgmlType::kQ5_K ||
+          (l.ffn_gate_exps.type == GgmlType::kIQ4_XS &&
+           routed_wide_tiles_ != 0) ||
+          q8_0) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
           l.ffn_down_exps.type == GgmlType::kQ5_K ||
@@ -1844,9 +1851,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
     const WeightType gate_type =
-        l.ffn_gate_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-        : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                                  : WeightType::kQ4_K;
+        l.ffn_gate_exps.type == GgmlType::kQ8_0     ? WeightType::kQ8_0
+        : l.ffn_gate_exps.type == GgmlType::kQ5_K   ? WeightType::kQ5_K
+        : l.ffn_gate_exps.type == GgmlType::kIQ4_XS ? WeightType::kIQ4_XS
+                                                    : WeightType::kQ4_K;
     const bool gated_ok =
         routed_wide_tiles_ != 0
             ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,

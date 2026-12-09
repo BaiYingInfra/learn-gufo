@@ -51,6 +51,10 @@ bool ProbeQwen4Gguf(const core::GgufReader& reader) {
         name != ".ffn_down_exps.weight") {
       continue;
     }
+    if (tensor.type == core::GgmlType::kIQ4_XS &&
+        name != ".ffn_down_exps.weight") {
+      continue;
+    }
     if (std::find(kExpertFormats.begin(), kExpertFormats.end(), tensor.type) ==
         kExpertFormats.end()) {
       return false;

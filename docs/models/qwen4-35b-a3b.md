@@ -25,6 +25,10 @@ To download the files yourself:
 
 Pass the first of the two model files to `--model`; Gufo finds the other.
 
+For text inference with `UD-Q4_K_M`, download both shards and pass the first
+shard path to `--model`. The `qwen4-35b-a3b-q4` catalog entry uses
+`UD-Q4_K_XL`. Both variants support the built-in MTP predictor.
+
 ## Run
 
 ```sh

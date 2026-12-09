@@ -23,7 +23,8 @@ void Require(bool condition, const char* message) {
 
 // A metadata-only fixture plus one trunk expert tensor of `type`.
 std::vector<std::uint8_t> Gguf(std::uint32_t width, GgmlType type,
-                               const std::string& architecture = "qwen4exp") {
+                               const std::string& architecture,
+                               const char* name) {
   std::vector<std::uint8_t> bytes;
   const auto pod = [&]<class T>(T value) {
     const auto offset = bytes.size();
@@ -49,7 +50,7 @@ std::vector<std::uint8_t> Gguf(std::uint32_t width, GgmlType type,
     pod(std::uint32_t{4});
     pod(value);
   }
-  text("blk.39.ffn_down_exps.weight");
+  text(name);
   pod(std::uint32_t{1});
   pod(std::uint64_t{256});
   pod(static_cast<std::uint32_t>(type));
@@ -63,8 +64,9 @@ struct Claims {
 };
 
 Claims Probe(std::uint32_t width, GgmlType type,
-             const std::string& architecture = "qwen4exp") {
-  const auto bytes = Gguf(width, type, architecture);
+             const std::string& architecture = "qwen4exp",
+             const char* name = "blk.39.ffn_down_exps.weight") {
+  const auto bytes = Gguf(width, type, architecture, name);
   std::string error;
   const auto reader =
       gufo::core::GgufReader::OpenMemory(bytes.data(), bytes.size(), &error);
@@ -81,6 +83,11 @@ int main() {
       Require(qwen4.qwen4, "the 2048-wide geometry is claimed");
       Require(!Probe(2560, type).qwen4,
               "Flash-Next's 2560-wide geometry is left to its extension");
+    }
+    for (const char* name :
+         {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"}) {
+      Require(Probe(2048, GgmlType::kIQ4_XS, "qwen4exp", name).qwen4,
+              "the IQ4_XS gate and up tensors of Q4_K_M are claimed");
     }
     const auto unsupported = Probe(2048, GgmlType::kIQ4_XS);
     Require(!unsupported.qwen4,
