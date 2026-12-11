@@ -1146,13 +1146,14 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     }
   }
   // Optional opt-in Turbo decode shadow (GUFO_DENSE_Q4K=1): quantizes large
-  // Q8_0 dense projections (ssm_in, attn_qkv, ssm_out, attn_out) to Q4_K for
-  // 1..8-token decode while keeping exact Q8_0 for prefill.
+  // Q8_0/BF16 dense, shared-expert and HC mixer projections to Q4_K for
+  // 1..8-token decode while keeping exact original weights for prefill.
   const char* dense_q4k = std::getenv("GUFO_DENSE_Q4K");
   if (dense_q4k != nullptr && std::string_view(dense_q4k) == "1") {
     const auto shadow = [&](DeviceTensor& t) {
-      if (t.empty() || t.format_state != nullptr ||
-          t.type != core::GgmlType::kQ8_0 || t.cols % 256 != 0)
+      if (t.empty() || t.format_state != nullptr || t.cols % 256 != 0)
+        return;
+      if (t.type != core::GgmlType::kQ8_0 && t.type != core::GgmlType::kBF16)
         return;
       const std::size_t bytes =
           std::size_t{t.rows} * (t.cols / 256) * 144;
@@ -1161,16 +1162,39 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
         return;
       m->allocations_.push_back(q4k);
       m->bytes_ += bytes + kTailMargin;
-      QuantizeQ8_0ToQ4K(t.data, q4k, t.rows, t.cols, nullptr);
+      if (t.type == core::GgmlType::kQ8_0) {
+        QuantizeQ8_0ToQ4K(t.data, q4k, t.rows, t.cols, nullptr);
+      } else {
+        QuantizeBF16ToQ4K(t.data, q4k, t.rows, t.cols, nullptr);
+      }
       (void)hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
                            kTailMargin, nullptr);
       t.decode_q4k = q4k;
     };
-    for (auto& l : m->layers_) {
+    const auto shadow_mixer = [&](DeviceMixer& mx) {
+      shadow(mx.down);
+      shadow(mx.up);
+    };
+    const auto shadow_layer = [&](DeviceLayer& l) {
       shadow(l.ssm_in);
       shadow(l.attn_qkv);
       shadow(l.ssm_out);
       shadow(l.attn_out);
+      shadow(l.shexp_gate);
+      shadow(l.shexp_up);
+      shadow(l.shexp_down);
+      shadow(l.ple_key);
+      shadow(l.ple_value);
+      shadow_mixer(l.hc_attn);
+      shadow_mixer(l.hc_ffn);
+    };
+    for (auto& l : m->layers_) {
+      shadow_layer(l);
+    }
+    shadow_mixer(m->hc_head_);
+    if (m->has_mtp_) {
+      shadow_layer(m->mtp_);
+      shadow_mixer(m->mtp_.nextn_head);
     }
   }
   for (const auto& c : conversions) {

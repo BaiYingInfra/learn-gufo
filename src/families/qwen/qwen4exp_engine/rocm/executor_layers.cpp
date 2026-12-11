@@ -8,19 +8,24 @@ namespace gufo::models::qwen4exp::rocm {
 
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
-  if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
+  if (w.decode_q4k != nullptr && q.data != nullptr && q.n <= kVecBatch &&
+      w.cols % 256 == 0) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
       return false;
     }
-    if (w.decode_q4k != nullptr && q.n <= kVecBatch && w.cols % 256 == 0) {
-      if (qwen4exp_mmq_q4_K_dense_vec_preq(
-              w.decode_q4k, q.data, out, static_cast<int>(w.rows),
-              static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
-        AssignError(error_msg, "Q4_K decode shadow GEMV failed");
-        return false;
-      }
-      return true;
+    if (qwen4exp_mmq_q4_K_dense_vec_preq(
+            w.decode_q4k, q.data, out, static_cast<int>(w.rows),
+            static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "Q4_K decode shadow GEMV failed");
+      return false;
+    }
+    return true;
+  }
+  if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
+    if (w.cols != q.k) {
+      AssignError(error_msg, "quantized input width mismatch");
+      return false;
     }
     if (qwen4exp_mmq_q8_0_dense_vec_preq(
             w.data, nullptr, q.data, out, static_cast<int>(w.rows),
@@ -45,6 +50,17 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
     Q8Input xq;
     if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
       return false;
+    }
+    if (up.decode_q4k != nullptr && gate.decode_q4k != nullptr &&
+        n_tokens <= kVecBatch && up.cols % 256 == 0) {
+      if (qwen4exp_mmq_q4_K_gated_dense_vec_preq(
+              up.decode_q4k, gate.decode_q4k, xq.data, out,
+              static_cast<int>(up.rows), static_cast<int>(n_tokens),
+              static_cast<int>(up.cols), stream_) != 0) {
+        AssignError(error_msg, "gated Q4_K shadow GEMV failed");
+        return false;
+      }
+      return true;
     }
     if (qwen4exp_mmq_q8_0_dense_vec_preq(
             up.data, gate.data, xq.data, out, static_cast<int>(up.rows),
@@ -246,6 +262,34 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         AssignError(error_msg, "dense F16 projection GEMM failed");
         return false;
       }
+    }
+    return true;
+  }
+  if (w.decode_q4k != nullptr && !MatrixRows(n_tokens) &&
+      n_tokens <= kVecBatch && w.cols % 256 == 0) {
+    if (w.cols <= 1024 &&
+        !(mixed_q8_ready_.src == x && mixed_q8_ready_.n == n_tokens &&
+          mixed_q8_ready_.k == w.cols) &&
+        !(xn_q8_ready_.src == x && xn_q8_ready_.n == n_tokens &&
+          xn_q8_ready_.k == w.cols)) {
+      if (qwen4exp_mmq_q4_K_dense_vec_f32(
+              w.decode_q4k, x, out, static_cast<int>(w.rows),
+              static_cast<int>(n_tokens), static_cast<int>(w.cols),
+              stream_) != 0) {
+        AssignError(error_msg, "Q4_K decode shadow F32 GEMV failed");
+        return false;
+      }
+      return true;
+    }
+    Q8Input q;
+    if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
+      return false;
+    if (qwen4exp_mmq_q4_K_dense_vec_preq(
+            w.decode_q4k, q.data, out, static_cast<int>(w.rows),
+            static_cast<int>(n_tokens), static_cast<int>(w.cols),
+            stream_) != 0) {
+      AssignError(error_msg, "Q4_K decode shadow GEMV failed");
+      return false;
     }
     return true;
   }
@@ -693,9 +737,12 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         !half_only && !no_f32) {
       // The combine, both projections, SiLU and the epilogue in one launch,
       // with the outputs and producer-written Q8_1 rows of the kernels below.
+      const bool use_q4k =
+          m.down.decode_q4k != nullptr && m.up.decode_q4k != nullptr &&
+          c.hc_low_rank == 256 && c.HcDim() % 256 == 0;
       HcFusedMix mix{
-          m.down.data,
-          m.up.data,
+          use_q4k ? m.down.decode_q4k : m.down.data,
+          use_q4k ? m.up.decode_q4k : m.up.data,
           p.res,
           p.block_out,
           p.inject,
@@ -717,10 +764,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           c.hc_low_rank,
           c.rms_eps,
           1.0F / static_cast<float>(c.hc_count)};
+      mix.q4k_weights = use_q4k;
       if (mix_next_ != nullptr && !mix_next_->empty()) {
-        mix.next = mix_next_->data;
-        mix.next_bytes =
-            std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+        if (mix_next_->decode_q4k != nullptr && n_tokens <= kVecBatch &&
+            mix_next_->cols % 256 == 0) {
+          const std::size_t q4k_bytes =
+              std::size_t{mix_next_->rows} * (mix_next_->cols / 256) * 144;
+          mix.next = mix_next_->decode_q4k;
+          mix.next_bytes = std::min(kMixNextBytes, q4k_bytes) / 16 * 16;
+        } else {
+          mix.next = mix_next_->data;
+          mix.next_bytes =
+              std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+        }
       }
       if (p.moe) {
         mix.moe_out = s_.down_e;

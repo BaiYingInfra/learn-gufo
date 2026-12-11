@@ -420,8 +420,9 @@ static int moe_vector_projection(int weight_type, const void* W,
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
        type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
       (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
-  const bool grouped_down = by_expert && n_tokens >= 12 &&
-                            type == GGML_TYPE_Q5_K;
+  const bool grouped_down =
+      by_expert && n_tokens >= 12 &&
+      (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
   const size_t group_bytes =
@@ -548,6 +549,39 @@ extern "C" int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8,
   const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
   mul_mat_vec_q4k_dense_dispatch(W, static_cast<const block_q8_1*>(X_q8),
                                  out_f32, K, M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+extern "C" int qwen4exp_mmq_q4_K_gated_dense_vec_preq(
+    const void* W_up, const void* W_gate, const void* X_q8, float* out_f32,
+    int M, int N, int K, hipStream_t stream) {
+  if (!W_up || !W_gate || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 8 ||
+      K <= 0 || K % QK_K != 0) {
+    fprintf(stderr,
+            "qwen4exp_mmq_q4_K_gated_dense_vec_preq: bad arguments M=%d N=%d "
+            "K=%d\n",
+            M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q4k_gated_dense_dispatch(W_up, W_gate,
+                                       static_cast<const block_q8_1*>(X_q8),
+                                       out_f32, K, M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+extern "C" int qwen4exp_mmq_q4_K_dense_vec_f32(const void* W,
+                                          const float* X_f32, float* out_f32,
+                                          int M, int N, int K,
+                                          hipStream_t stream) {
+  if (!W || !X_f32 || !out_f32 || M <= 0 || N <= 0 || N > 8 || K <= 0 ||
+      K > 1024 || K % QK_K != 0) {
+    fprintf(stderr,
+            "qwen4exp_mmq_q4_K_dense_vec_f32: bad arguments M=%d N=%d K=%d\n", M,
+            N, K);
+    return -1;
+  }
+  mul_mat_vec_q4k_dense_f32_dispatch(W, X_f32, out_f32, K, M, N, stream);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 

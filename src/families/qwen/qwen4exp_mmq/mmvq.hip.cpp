@@ -925,6 +925,214 @@ void mul_mat_vec_q4k_dense_dispatch(const void* weights,
   }
 }
 
+template<int ncols_dst>
+__launch_bounds__(32, 1) static __global__
+    void mul_mat_vec_q4k_gated_dense(const void* __restrict__ up_weights,
+                                     const void* __restrict__ gate_weights,
+                                     const block_q8_1* __restrict__ input,
+                                     float* __restrict__ output,
+                                     const uint32_t ncols_x,
+                                     const uint32_t nrows_x,
+                                     const uint32_t stride_col_y) {
+  constexpr int qi = QI4_K;
+  constexpr int vdr = VDR_Q4_K_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  const int blocks_per_row = ncols_x / QK_K;
+  const int row_offset = row * blocks_per_row;
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum_up[ncols_dst] = {};
+  float sum_gate[ncols_dst] = {};
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    const int kby = kbx * (QK_K / QK8_1);
+    const Q4MoeFragment w_up(up_weights, row_offset + kbx, kqs);
+    const Q4MoeFragment w_gate(gate_weights, row_offset + kbx, kqs);
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      const block_q8_1* xj = input + j * stride_col_y + kby;
+      sum_up[j] = w_up.Accumulate(sum_up[j], xj, kqs);
+      sum_gate[j] = w_gate.Accumulate(sum_gate[j], xj, kqs);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < ncols_dst; ++j) {
+    const float u = warp_reduce_sum<32>(sum_up[j]);
+    const float g = warp_reduce_sum<32>(sum_gate[j]);
+    if (lane == 0) {
+      output[j * nrows_x + row] = (g / (1.0f + __expf(-g))) * u;
+    }
+  }
+}
+
+template<int tokens>
+static void launch_q4k_gated(const void* up_weights, const void* gate_weights,
+                             const block_q8_1* input, float* output, int k,
+                             int rows, int input_stride, hipStream_t stream) {
+  mul_mat_vec_q4k_gated_dense<tokens><<<rows, 32, 0, stream>>>(
+      up_weights, gate_weights, input, output, k, rows, input_stride);
+}
+
+void mul_mat_vec_q4k_gated_dense_dispatch(const void* up_weights,
+                                          const void* gate_weights,
+                                          const block_q8_1* input,
+                                          float* output, int k, int rows,
+                                          int tokens, int input_stride,
+                                          hipStream_t stream) {
+  GGML_ASSERT(k % QK_K == 0 && rows > 0 && tokens >= 1 && tokens <= 8);
+  switch (tokens) {
+    case 1:
+      launch_q4k_gated<1>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 2:
+      launch_q4k_gated<2>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 3:
+      launch_q4k_gated<3>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 4:
+      launch_q4k_gated<4>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 5:
+      launch_q4k_gated<5>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 6:
+      launch_q4k_gated<6>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 7:
+      launch_q4k_gated<7>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+    case 8:
+      launch_q4k_gated<8>(up_weights, gate_weights, input, output, k, rows,
+                          input_stride, stream);
+      break;
+  }
+}
+
+// Q4_K dense projection for small K (<= 1024, K % 256 == 0, e.g. shared expert
+// down K=512): quantizes input_f32 into LDS block_q8_1 once per 32-row block
+// (8 waves x 4 rows/wave), cutting redundant quantization/sync 4x and keeping
+// LDS activations in registers across all 4 rows.
+template<int ncols_dst>
+__launch_bounds__(256) static __global__
+    void mul_mat_vec_q4k_dense_f32(const void* __restrict__ weights,
+                                   const float* __restrict__ input_f32,
+                                   float* __restrict__ output,
+                                   const uint32_t ncols_x,
+                                   const uint32_t nrows_x) {
+  constexpr int kWaves = 8;
+  constexpr int kRowsPerWave = 4;
+  constexpr int kMaxQ8Blocks = 32;  // K <= 1024
+  __shared__ block_q8_1 lds_x[ncols_dst * kMaxQ8Blocks];
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  const int q8_per_tok = static_cast<int>(ncols_x / QK8_1);
+  const int total_q8 = ncols_dst * q8_per_tok;
+  for (int b = wave; b < total_q8; b += kWaves) {
+    const int t = b / q8_per_tok;
+    const int blk = b % q8_per_tok;
+    const float xi = input_f32[t * ncols_x + blk * QK8_1 + lane];
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+    }
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : static_cast<int8_t>(roundf(xi / d));
+    const int sumq = warp_reduce_sum<32>(static_cast<int>(q));
+    lds_x[b].qs[lane] = q;
+    if (lane == 0) {
+      lds_x[b].ds = make_half2(d, d * static_cast<float>(sumq));
+    }
+  }
+  __syncthreads();
+
+  const uint32_t row0 = (blockIdx.x * kWaves + wave) * kRowsPerWave;
+  if (row0 >= nrows_x) return;
+
+  constexpr int qi = QI4_K;
+  constexpr int vdr = VDR_Q4_K_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int blocks_per_row = static_cast<int>(ncols_x / QK_K);
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum[kRowsPerWave][ncols_dst] = {};
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    const int kby = kbx * (QK_K / QK8_1);
+#pragma unroll
+    for (int r = 0; r < kRowsPerWave; ++r) {
+      const uint32_t row = row0 + r;
+      if (row < nrows_x) {
+        const Q4MoeFragment w(weights, static_cast<int>(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j)
+          sum[r][j] = w.Accumulate(sum[r][j], lds_x + j * q8_per_tok + kby, kqs);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kRowsPerWave; ++r) {
+    const uint32_t row = row0 + r;
+    if (row < nrows_x) {
+#pragma unroll
+      for (int j = 0; j < ncols_dst; ++j) {
+        const float v = warp_reduce_sum<32>(sum[r][j]);
+        if (lane == 0)
+          output[j * nrows_x + row] = v;
+      }
+    }
+  }
+}
+
+template<int tokens>
+static void launch_q4k_f32(const void* weights, const float* input_f32,
+                           float* output, int k, int rows, hipStream_t stream) {
+  mul_mat_vec_q4k_dense_f32<tokens><<<(rows + 31) / 32, 256, 0, stream>>>(
+      weights, input_f32, output, k, rows);
+}
+
+void mul_mat_vec_q4k_dense_f32_dispatch(const void* weights,
+                                        const float* input_f32, float* output,
+                                        int k, int rows, int tokens,
+                                        hipStream_t stream) {
+  GGML_ASSERT(k > 0 && k <= 1024 && k % QK_K == 0 && rows > 0 && tokens >= 1 &&
+              tokens <= 8);
+  switch (tokens) {
+    case 1:
+      launch_q4k_f32<1>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 2:
+      launch_q4k_f32<2>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 3:
+      launch_q4k_f32<3>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 4:
+      launch_q4k_f32<4>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 5:
+      launch_q4k_f32<5>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 6:
+      launch_q4k_f32<6>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 7:
+      launch_q4k_f32<7>(weights, input_f32, output, k, rows, stream);
+      break;
+    case 8:
+      launch_q4k_f32<8>(weights, input_f32, output, k, rows, stream);
+      break;
+  }
+}
+
 // Q6_K dense projection (an output head kept in its GGUF format) of 1..8
 // rows: upstream's vec_dot_q6_K_q8_1 per lane and one 32-lane reduction per
 // input, so a row's logits do not depend on the batch width. A wave takes

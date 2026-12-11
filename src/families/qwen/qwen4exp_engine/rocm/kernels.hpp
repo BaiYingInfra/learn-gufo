@@ -871,6 +871,11 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
 /// values. One launch; the result depends only on the input bytes.
 void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
                        std::uint32_t cols, hipStream_t stream);
+
+/// Quantizes `rows` x `cols` BF16 weights (cols a multiple of 256) into
+/// `Q4_K` superblocks, matching ggml's Q4_K reference quantizer.
+void QuantizeBF16ToQ4K(const void* bf16, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream);
 /// Two-bit codes of 32 draft-head weights: weight 16 h + 4 s + b is bits
 /// 8 b + 2 s of words[h], so (word >> 2 s) & 0x03030303 holds the codes of
 /// four consecutive weights, in the byte order of their Q8_1 inputs. Code c

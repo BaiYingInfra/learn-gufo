@@ -43,6 +43,17 @@ int qwen4exp_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
 int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
 
+// Fused Q4_K gated dense projection: silu(W_gate @ X) * (W_up @ X) for 1-8 rows.
+int qwen4exp_mmq_q4_K_gated_dense_vec_preq(const void* W_up, const void* W_gate,
+                                      const void* X_q8, float* out, int M, int N,
+                                      int K, hipStream_t stream);
+
+// Q4_K dense projection for 1-8 F32 rows (K <= 1024, K % 256 == 0) with inline
+// LDS Q8_1 quantization, eliminating the standalone quantize_q8_1 launch.
+int qwen4exp_mmq_q4_K_dense_vec_f32(const void* W, const float* X_f32,
+                               float* out, int M, int N, int K,
+                               hipStream_t stream);
+
 // A Q6_K output head kept in its GGUF format, 1–8 caller-quantized rows.
 int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);

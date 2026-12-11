@@ -44,6 +44,18 @@ struct FromQ8_0 {
       x[i] = static_cast<float>(b.qs[i]) * d;
   }
 };
+
+struct FromBF16 {
+  const std::uint16_t* bf16;
+  __device__ void operator()(std::size_t superblock, unsigned j,
+                             float (&x)[32]) const {
+    const std::uint16_t* src = bf16 + (superblock * 8 + j) * 32;
+    for (int i = 0; i < 32; ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+      x[i] = __builtin_bit_cast(float, bits);
+    }
+  }
+};
 __device__ __forceinline__ int NearestInt(float value) {
   return static_cast<int>(__builtin_rintf(value));  // ggml: ties to even
 }
@@ -425,6 +437,18 @@ void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
       QuantizeQ4KKernel<FromQ8_0>,
       dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
       dim3(kThreads), 0, stream, FromQ8_0{static_cast<const Q8_0Block*>(q8)},
+      static_cast<Q4KBlock*>(q4k), superblocks);
+}
+
+void QuantizeBF16ToQ4K(const void* bf16, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream) {
+  const std::size_t superblocks = rows * (cols / 256);
+  constexpr std::size_t kPerBlock = kThreads / 8;
+  hipLaunchKernelGGL(
+      QuantizeQ4KKernel<FromBF16>,
+      dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
+      dim3(kThreads), 0, stream,
+      FromBF16{static_cast<const std::uint16_t*>(bf16)},
       static_cast<Q4KBlock*>(q4k), superblocks);
 }
 

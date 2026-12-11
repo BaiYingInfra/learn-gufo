@@ -49,6 +49,8 @@ struct HcFusedMix {
   const float* moe_gate{nullptr};  ///< per token, at moe_gate_stride
   std::uint32_t moe_gate_stride{0};
   std::uint32_t moe_k{0};
+  /// Optional Turbo decode mode: `down` and `up` point to Q4_K shadows.
+  bool q4k_weights{false};
 };
 /// Device bytes of HcMixQ8Fused's counters and intermediates. Allocate them
 /// zeroed once; every launch leaves its counters zero again, so captured
