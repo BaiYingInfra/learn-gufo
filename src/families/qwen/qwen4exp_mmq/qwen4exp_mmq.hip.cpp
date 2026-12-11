@@ -363,7 +363,7 @@ static int moe_vector_projection(int weight_type, const void* W,
   const auto type = static_cast<ggml_type>(weight_type);
   if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
       type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
-      (type != GGML_TYPE_IQ4_XS || gated) &&
+      type != GGML_TYPE_IQ4_XS &&
       (type != GGML_TYPE_Q6_K || gated || W_b)) {
     fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
     return -1;
@@ -390,11 +390,13 @@ static int moe_vector_projection(int weight_type, const void* W,
     return -1;
   }
   const int max_gated_rows =
-      type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMVQ_MAX_ROUTED_BATCH
-                                                       : MMVQ_MAX_BATCH_SIZE;
+      type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+              type == GGML_TYPE_IQ4_XS
+          ? MMVQ_MAX_ROUTED_BATCH
+          : MMVQ_MAX_BATCH_SIZE;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
                 (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-                 type != GGML_TYPE_Q8_0))) {
+                 type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_Q8_0))) {
     fprintf(stderr,
             "%s: gated vector exceeds its format's row or expert limit\n",
             tag);
@@ -418,10 +420,14 @@ static int moe_vector_projection(int weight_type, const void* W,
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
        type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
       (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
+  const bool grouped_down = by_expert && n_tokens >= 12 &&
+                            type == GGML_TYPE_Q5_K;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
   const size_t group_bytes =
-      by_expert ? 2 * size_t(n_tokens) * sizeof(int32_t)
+      by_expert ? (2 * size_t(n_tokens) +
+                   (grouped_down ? (1 + 3 * size_t(n_tokens)) : 0)) *
+                      sizeof(int32_t)
       : gated && n_tokens > 1
           ? (n_tokens > MMVQ_MAX_BATCH_SIZE
                  ? 2 * sizeof(int32_t) + 2 * size_t(n_tokens) * n_expert_used *
@@ -480,6 +486,19 @@ static int moe_vector_projection(int weight_type, const void* W,
     if (err != hipSuccess) {
       fprintf(stderr, "%s: gated vector launch failed: %s\n", tag,
               hipGetErrorString(err));
+      return -3;
+    }
+    return 0;
+  }
+  if (grouped_down) {
+    int32_t* run_scratch = slot_of_rank + n_tokens;
+    mul_mat_vec_moe_down_grouped_dispatch(
+        W, type, input, sorted_ids, slot_of_rank, run_scratch, out_f32, K, M,
+        n_tokens, input_stride, stream);
+    err = hipGetLastError();
+    if (err != hipSuccess) {
+      fprintf(stderr, "%s: mul_mat_vec_moe_down_grouped_dispatch failed: %s\n",
+              tag, hipGetErrorString(err));
       return -3;
     }
     return 0;
@@ -564,6 +583,26 @@ extern "C" int qwen4exp_mmq_q4_K_sketch_vec_preq(
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+extern "C" int qwen4exp_mmq_q8_0_sketch_vec_preq(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* W, const void* X_q8, float* out_f32, uint32_t* counters, int M,
+    int N, int K, float margin, hipStream_t stream) {
+  if (!codes || !scales || !row_scales || !W || !X_q8 || !out_f32 ||
+      !counters || M <= 0 || N <= 0 || N > 8 || K <= 0 || K % QK8_0 != 0 ||
+      K > 3072) {
+    fprintf(stderr,
+            "qwen4exp_mmq_q8_0_sketch_vec_preq: bad arguments M=%d N=%d K=%d\n",
+            M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q8_sketch_dispatch(codes, scales, row_scales, W,
+                                 static_cast<const block_q8_1*>(X_q8), out_f32,
+                                 counters, K, M, N, input_stride, margin,
+                                 stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 extern "C" int qwen4exp_mmq_moe_gated_vec(int weight_type, const void* gate,
                                      const void* up, const float* x,
                                      const int32_t* ids, float* out, int m,
@@ -599,7 +638,7 @@ extern "C" int qwen4exp_mmq_moe_gated_down_vec(
       m % MATRIX_ROW_PADDING != 0 || k % ggml_blck_size(gtype) != 0 ||
       m % ggml_blck_size(dtype) != 0 ||
       (gtype != GGML_TYPE_Q4_K && gtype != GGML_TYPE_Q5_K &&
-       gtype != GGML_TYPE_Q8_0) ||
+       gtype != GGML_TYPE_Q8_0 && gtype != GGML_TYPE_IQ4_XS) ||
       (dtype != GGML_TYPE_Q5_1 && dtype != GGML_TYPE_Q8_0 &&
        dtype != GGML_TYPE_Q5_K && dtype != GGML_TYPE_Q6_K)) {
     fprintf(stderr, "%s: unsupported arguments\n", tag);

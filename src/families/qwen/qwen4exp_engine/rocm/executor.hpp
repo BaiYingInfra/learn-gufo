@@ -804,6 +804,10 @@ private:
   /// per launch: every head row takes this one route at any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                std::string* error_msg) const;
+  /// The Q8_0 output head via its two-bit sketch + exact Q8_0 rescore (1..8
+  /// rows per launch) for decode and speculative verification.
+  bool HeadQ8Sketch(const float* x, float* out, std::uint32_t n_tokens,
+                    std::string* error_msg) const;
   /// out = (up . x) * silu(gate . x); s_.shexp_gate is scratch.
   /// With `down` (the projection that consumes the result), a wide batch
   /// leaves only that projection's staged input form (F16 rows in

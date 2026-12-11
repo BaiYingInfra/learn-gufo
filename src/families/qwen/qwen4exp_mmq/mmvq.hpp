@@ -36,6 +36,18 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      uint32_t* counters, int k, int rows,
                                      float margin, hipStream_t stream);
 
+// Q8_0 output head (1..8 tokens) through its two-bit sketch: sketch logits
+// for every row, then exact Q8_0 logits for rows within `margin` of each
+// token's largest sketch logit. counters: (tokens + 1) zeroed words (at least
+// 9 words allocated), left zero again after.
+void mul_mat_vec_q8_sketch_dispatch(const void* codes, const void* scales,
+                                    const float* row_scales,
+                                    const void* weights,
+                                    const block_q8_1* input, float* output,
+                                    uint32_t* counters, int k, int rows,
+                                    int tokens, int input_stride, float margin,
+                                    hipStream_t stream);
+
 void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
@@ -49,6 +61,19 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              int k, int rows, int tokens, int experts_used,
                              int input_stride, hipStream_t stream,
                              const int32_t* dst_slots = nullptr);
+
+// Grouped expert down projection for expert-sorted slots (Q5_K / Q6_K):
+// merges contiguous runs of identical experts (up to 8 slots per run) so each
+// expert's down weights are read once from DRAM across all matching slots.
+// scratch must hold (1 + 3 * tokens) int32_t words.
+void mul_mat_vec_moe_down_grouped_dispatch(const void* weights, ggml_type type,
+                                           const block_q8_1* input,
+                                           const int32_t* sorted_ids,
+                                           const int32_t* slot_of_rank,
+                                           int32_t* scratch, float* output,
+                                           int k, int rows, int slots,
+                                           int input_stride,
+                                           hipStream_t stream);
 // Scratch ints mul_mat_vec_moe_gated needs for 2..MMVQ_MAX_BATCH_SIZE tokens:
 // a group per slot and two anchor lists.
 constexpr int mmvq_moe_group_ints(int tokens, int experts_used) {
@@ -83,4 +108,4 @@ void mul_mat_vec_moe_batch_wave32_split(const void* gate, const void* up,
                                        const int32_t* storage, float* output,
                                        int k, int rows, int tokens,
                                        int experts_used, int input_stride,
-                                       hipStream_t stream, bool q5k = false);
+                                       hipStream_t stream, ggml_type type);

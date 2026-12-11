@@ -35,6 +35,9 @@ struct DeviceTensor {
   /// Uploader::HalfProjection): the dense F16 WMMA routes take it as they
   /// take Q8_0 weights, with F16 rows in place of the decoded codes.
   bool f16_projection{false};
+  /// Optional opt-in Q4_K decode shadow of a Q8_0 dense projection
+  /// (GUFO_DENSE_Q4K=1): prefill keeps Q8_0 while 1..8-token decode reads Q4_K.
+  void* decode_q4k{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
@@ -189,6 +192,9 @@ public:
     std::uint32_t* counters{nullptr};
   };
   const DraftSketch& draft_sketch() const noexcept { return draft_sketch_; }
+  /// A two-bit sketch of a Q8_0 output() head (SketchQ8_0, 2.25 bits/weight)
+  /// with 9 device counter words for 1..8-token exact-rescore projection.
+  const DraftSketch& output_sketch() const noexcept { return output_sketch_; }
   /// Special tokens above the prefix: the first rows of each session's
   /// draft table.
   std::span<const std::int32_t> draft_specials() const noexcept {
@@ -257,6 +263,7 @@ private:
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
   DraftSketch draft_sketch_;
+  DraftSketch output_sketch_;
   DeviceTensor draft_source_;
   std::size_t draft_source_bytes_{0};
   std::vector<std::int32_t> draft_specials_;

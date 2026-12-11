@@ -885,6 +885,10 @@ struct DraftSketchGroup {
 void SketchQ4K(const void* q4k, void* codes, void* scales, void* row_scales,
                std::size_t rows, std::uint32_t cols, hipStream_t stream);
 
+/// A two-bit sketch of Q8_0 rows (cols a multiple of 32, at most 256 groups).
+void SketchQ8_0(const void* q8, void* codes, void* scales, void* row_scales,
+                std::size_t rows, std::uint32_t cols, hipStream_t stream);
+
 /// Draft logits of empty table slots (table[i] < 0) become -infinity.
 void MaskDraftLogits(float* logits, const std::int32_t* table, std::uint32_t n,
                      hipStream_t stream);

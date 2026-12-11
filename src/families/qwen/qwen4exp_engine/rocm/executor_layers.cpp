@@ -13,6 +13,15 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
       AssignError(error_msg, "quantized input width mismatch");
       return false;
     }
+    if (w.decode_q4k != nullptr && q.n <= kVecBatch && w.cols % 256 == 0) {
+      if (qwen4exp_mmq_q4_K_dense_vec_preq(
+              w.decode_q4k, q.data, out, static_cast<int>(w.rows),
+              static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "Q4_K decode shadow GEMV failed");
+        return false;
+      }
+      return true;
+    }
     if (qwen4exp_mmq_q8_0_dense_vec_preq(
             w.data, nullptr, q.data, out, static_cast<int>(w.rows),
             static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
@@ -142,6 +151,50 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
   return true;
 }
 
+bool Executor::HeadQ8Sketch(const float* x, float* out, std::uint32_t n_tokens,
+                            std::string* error_msg) const {
+  const DeviceTensor& w = model_->output();
+  const auto& sketch = model_->output_sketch();
+  // 14.0-logit safety margin covers greedy argmax (max sketch error ~5.9) as
+  // well as top-k / top-p sampling tails down to p < 1e-4 with exact Q8_0.
+  static const float kMargin = []() {
+    if (const char* env = std::getenv("GUFO_OUTPUT_SKETCH_MARGIN")) {
+      const float v = std::strtof(env, nullptr);
+      if (v > 0.0F)
+        return v;
+    }
+    return 14.0F;
+  }();
+  constexpr std::uint32_t kRows = 8;
+  for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
+    const std::uint32_t rows = std::min(kRows, n_tokens - r0);
+    const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+    Q8Input q;
+    if (!Quantize(src, rows, w.cols, &q, error_msg))
+      return false;
+    const void* input = q.data;
+    if (input == nullptr) {
+      void* slot = s_.x_q8[q8_slot_];
+      q8_slot_ ^= 1u;
+      if (qwen4exp_mmq_quantize_q8_1(src, slot, static_cast<int>(rows),
+                                     static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "activation quantization failed");
+        return false;
+      }
+      input = slot;
+    }
+    if (qwen4exp_mmq_q8_0_sketch_vec_preq(
+            sketch.codes, sketch.scales, sketch.row_scales, w.data, input,
+            out + static_cast<std::size_t>(r0) * w.rows, sketch.counters,
+            static_cast<int>(w.rows), static_cast<int>(rows),
+            static_cast<int>(w.cols), kMargin, stream_) != 0) {
+      AssignError(error_msg, "Q8_0 sketch output head projection failed");
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
   if (w.format_state != nullptr) [[unlikely]] {
@@ -149,6 +202,9 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return HeadQ6K(x, out, n_tokens, error_msg);
+  if (&w == &model_->output() && model_->output_sketch().codes != nullptr &&
+      n_tokens <= 64)
+    return HeadQ8Sketch(x, out, n_tokens, error_msg);
   if (w.type == GgmlType::kQ4_K) {
     // The draft head (DeviceModel::SetDraftVocab): use the dense Q4_K decode
     // kernel at decode widths.
@@ -445,7 +501,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+       a.type == GgmlType::kQ8_0 || a.type == GgmlType::kIQ4_XS)) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -506,7 +562,7 @@ bool Executor::FusedDownInput(const DeviceLayer& l) const {
          g.rows <= kMoeDownQ8Rows && c.num_experts_used > 1 &&
          c.num_experts_used <= 32 && d.cols == g.rows &&
          (g.type == GgmlType::kQ4_K || g.type == GgmlType::kQ5_K ||
-          g.type == GgmlType::kQ8_0) &&
+          g.type == GgmlType::kQ8_0 || g.type == GgmlType::kIQ4_XS) &&
          (d.type == GgmlType::kQ5_1 || d.type == GgmlType::kQ5_K ||
           d.type == GgmlType::kQ6_K || d.type == GgmlType::kQ8_0);
 }
@@ -1530,14 +1586,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                c.num_experts, used, stream_);
   }
-  // Keep the counts fresh on device for EVERY pass: narrow passes never
-  // download them, but extension stages (CompactRoutes) still build their
-  // padded bucket maps from s_.expert_counts there. Left at the last wide
-  // pass's values, a stale sum can push pad_total past the map carve and
-  // RoutedPadBoundsKernel's padding blank would write -1 sentinels outside
-  // the maps into adjacent state. The download contract below is unchanged.
-  ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
-               stream_);
+  // Keep counts fresh only when wide routed paths or external extension stages
+  // read s_.expert_counts; native narrow/decode passes never touch it.
+  if (ExpertMatrixRows(n_tokens) || l.ffn_gate_exps.format_state != nullptr) {
+    ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
+                 stream_);
+  }
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,

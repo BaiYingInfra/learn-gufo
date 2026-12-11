@@ -1415,3 +1415,90 @@ struct Q4MoeFragment {
     return __builtin_fmaf(-dmf.y, sumf_m, __builtin_fmaf(dmf.x, sumf_d, sum));
   }
 };
+
+struct IQ4XsMoeFragment {
+  int2 v[4];
+  half d;
+  int ls_bias;
+  int bq8_idx;
+
+  __device__ __forceinline__ IQ4XsMoeFragment(const void* weights, int block,
+                                              int iqs) {
+    const auto* bq4 = static_cast<const block_iq4_xs*>(weights) + block;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+      v[j] = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+    }
+    const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) |
+                   (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+    ls_bias = ls - 32;
+    d = bq4->d;
+    bq8_idx = iqs / 4;
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* x, int /*iqs*/) const {
+    const auto* bq8 = x + bq8_idx;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int u0 = get_int_b4(bq8->qs, j + 0);
+      const int u1 = get_int_b4(bq8->qs, j + 4);
+      sumi = ggml_hip_dp4a(v[j].x, u0, sumi);
+      sumi = ggml_hip_dp4a(v[j].y, u1, sumi);
+    }
+    sumi *= ls_bias;
+    return (__half2float(d) * __low2float(bq8->ds)) * sumi;
+  }
+
+  __device__ __forceinline__ float Accumulate(float sum, const block_q8_1* x,
+                                              int iqs) const {
+    return sum + Dot(x, iqs);
+  }
+};
+
+struct Q6MoeFragment {
+  int vi[QR6_K];
+  int sc[QR6_K];
+  float d;
+  int bq8_offset;
+
+  __device__ __forceinline__ Q6MoeFragment(const void* weights, int block,
+                                           int iqs) {
+    const auto* bq6_K = static_cast<const block_q6_K*>(weights) + block;
+    bq8_offset =
+        2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int scale_offset =
+        (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int vl = get_int_b2(bq6_K->ql, iqs);
+    const int vh =
+        get_int_b2(bq6_K->qh,
+                   (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >>
+        vh_shift;
+    d = bq6_K->d;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+      sc[i] = bq6_K->scales[scale_offset + 4 * i];
+      const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+      const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+      vi[i] = __vsubss4((vil | vih), 0x20202020);
+    }
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+      const int u = get_int_b4(x[bq8_offset + 2 * i].qs, iqs % QI8_1);
+      const float d8 = __low2float(x[bq8_offset + 2 * i].ds);
+      sumf += d8 * (ggml_hip_dp4a(vi[i], u, 0) * sc[i]);
+    }
+    return d * sumf;
+  }
+
+  __device__ __forceinline__ float Accumulate(float sum, const block_q8_1* x,
+                                              int iqs) const {
+    return sum + Dot(x, iqs);
+  }
+};

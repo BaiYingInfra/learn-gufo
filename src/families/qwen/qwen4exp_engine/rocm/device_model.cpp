@@ -1113,6 +1113,66 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   m->layers_ = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
   m->has_mtp_ = mtp != nullptr;
+  // Build a two-bit sketch of large Q8_0 output heads so 1..8-token decode and
+  // verification read 2.25 bits/weight instead of 8.5, rescoring candidates
+  // with exact Q8_0 dot products. Set GUFO_DISABLE_OUTPUT_SKETCH=1 to bypass.
+  const char* disable_sketch = std::getenv("GUFO_DISABLE_OUTPUT_SKETCH");
+  const bool want_output_sketch =
+      (disable_sketch == nullptr || std::string_view(disable_sketch) != "1") &&
+      m->output_q6k_.empty() && m->output_.format_state == nullptr &&
+      m->output_.type == core::GgmlType::kQ8_0 && m->output_.rows >= 32768 &&
+      m->output_.cols % 32 == 0 && m->output_.cols <= 3072;
+  if (want_output_sketch) {
+    const std::size_t rows = m->output_.rows;
+    const std::size_t groups = rows * (m->output_.cols / 32);
+    void* sketch = nullptr;
+    const std::size_t sketch_bytes =
+        groups * (sizeof(DraftSketchGroup) + 1) + rows * sizeof(float) +
+        9 * sizeof(std::uint32_t);
+    if (hipMalloc(&sketch, sketch_bytes) == hipSuccess) {
+      m->allocations_.push_back(sketch);
+      m->bytes_ += sketch_bytes;
+      auto* codes = static_cast<std::uint8_t*>(sketch);
+      auto* row_scales =
+          reinterpret_cast<float*>(codes + groups * sizeof(DraftSketchGroup));
+      auto* counters = reinterpret_cast<std::uint32_t*>(row_scales + rows);
+      auto* scales = reinterpret_cast<std::uint8_t*>(counters + 9);
+      SketchQ8_0(m->output_.data, codes, scales, row_scales, rows,
+                 m->output_.cols, nullptr);
+      if (hipMemsetAsync(counters, 0, 9 * sizeof(std::uint32_t), nullptr) ==
+          hipSuccess) {
+        m->output_sketch_ = {codes, scales, row_scales, counters};
+      }
+    }
+  }
+  // Optional opt-in Turbo decode shadow (GUFO_DENSE_Q4K=1): quantizes large
+  // Q8_0 dense projections (ssm_in, attn_qkv, ssm_out, attn_out) to Q4_K for
+  // 1..8-token decode while keeping exact Q8_0 for prefill.
+  const char* dense_q4k = std::getenv("GUFO_DENSE_Q4K");
+  if (dense_q4k != nullptr && std::string_view(dense_q4k) == "1") {
+    const auto shadow = [&](DeviceTensor& t) {
+      if (t.empty() || t.format_state != nullptr ||
+          t.type != core::GgmlType::kQ8_0 || t.cols % 256 != 0)
+        return;
+      const std::size_t bytes =
+          std::size_t{t.rows} * (t.cols / 256) * 144;
+      void* q4k = nullptr;
+      if (hipMalloc(&q4k, bytes + kTailMargin) != hipSuccess)
+        return;
+      m->allocations_.push_back(q4k);
+      m->bytes_ += bytes + kTailMargin;
+      QuantizeQ8_0ToQ4K(t.data, q4k, t.rows, t.cols, nullptr);
+      (void)hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
+                           kTailMargin, nullptr);
+      t.decode_q4k = q4k;
+    };
+    for (auto& l : m->layers_) {
+      shadow(l.ssm_in);
+      shadow(l.attn_qkv);
+      shadow(l.ssm_out);
+      shadow(l.attn_out);
+    }
+  }
   for (const auto& c : conversions) {
     if (c.expand_q8) {
       ExpandQ8_0(c.source, static_cast<float*>(c.destination), c.count,

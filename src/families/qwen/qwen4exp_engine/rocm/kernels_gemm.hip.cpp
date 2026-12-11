@@ -1338,18 +1338,32 @@ __launch_bounds__(256) __global__
     a_data[i] = make_uint4(0u, 0u, 0u, 0u);
 
   const auto fetch_stage = [&]<int G>(int sb) {
-    if constexpr (!kIq && G == 0) {
+    if constexpr (G == 0) {
       const std::uint8_t* blk = w_row + (sb * kBlockBytes);
-      const auto* chunks = reinterpret_cast<const uint4*>(blk);
-      constexpr int kCodeChunk = kQ5K ? 3 : 1;
-      raw_header = chunks[0];
-      if constexpr (kQ5K) {
-        raw_qh[0] = chunks[1];
-        raw_qh[1] = chunks[2];
-      }
+      if constexpr (kIq) {
+        // IQ4XSBlock is 136 bytes (8-byte aligned): 8-byte header (d, scales_h,
+        // scales_l[4]) followed by 8 x 16-byte sub-block code chunks.
+        const auto* h2 = reinterpret_cast<const uint2*>(blk);
+        raw_header = make_uint4(h2[0].x, h2[0].y, 0u, 0u);
+        const auto* c2 = reinterpret_cast<const uint2*>(blk + 8);
 #pragma unroll
-      for (int g = 0; g < 4; ++g)
-        raw_codes[g] = chunks[kCodeChunk + (g * 2) + f_c];
+        for (int g = 0; g < 4; ++g) {
+          const int idx = ((g * 2) + f_c) * 2;
+          raw_codes[g] =
+              make_uint4(c2[idx].x, c2[idx].y, c2[idx + 1].x, c2[idx + 1].y);
+        }
+      } else {
+        const auto* chunks = reinterpret_cast<const uint4*>(blk);
+        constexpr int kCodeChunk = kQ5K ? 3 : 1;
+        raw_header = chunks[0];
+        if constexpr (kQ5K) {
+          raw_qh[0] = chunks[1];
+          raw_qh[1] = chunks[2];
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+          raw_codes[g] = chunks[kCodeChunk + (g * 2) + f_c];
+      }
     }
     const int kb0 = (sb * 8) + (G * 2);
 #pragma unroll
@@ -1364,18 +1378,32 @@ __launch_bounds__(256) __global__
   std::uint32_t own_scale = 0;  ///< block 2G + f_c
   std::uint32_t own_high = 0;   ///< Q5_K: block 2G + f_c
   const auto commit_stage = [&]<int G>() {
-    if constexpr (!kIq) {
-      if constexpr (G == 0) {
-        header = raw_header;
+    if constexpr (G == 0) {
+      header = raw_header;
 #pragma unroll
-        for (int g = 0; g < 4; ++g)
-          codes[g] = raw_codes[g];
-        if constexpr (kQ5K) {
-          qh[0] = raw_qh[0];
-          qh[1] = raw_qh[1];
-        }
+      for (int g = 0; g < 4; ++g)
+        codes[g] = raw_codes[g];
+      if constexpr (kQ5K) {
+        qh[0] = raw_qh[0];
+        qh[1] = raw_qh[1];
       }
-      const int sb32 = (2 * G) + f_c;
+    }
+    const int sb32 = (2 * G) + f_c;
+    if constexpr (kIq) {
+      // header.x = {d (lo16), scales_h (hi16)}, header.y = scales_l[0..3].
+      // Scale by 64x so small IQ4_XS scales never underflow FP16; the decode
+      // magic 0x4C00 (16.0, step 1/64) divides q by 64 identically.
+      const __half d_h =
+          __builtin_bit_cast(__half, static_cast<std::uint16_t>(header.x));
+      const std::uint32_t scales_h = header.x >> 16U;
+      const std::uint32_t lo = (header.y >> (4U * static_cast<unsigned>(sb32))) & 0x0FU;
+      const std::uint32_t hi = (scales_h >> (2U * static_cast<unsigned>(sb32))) & 0x03U;
+      const int ls = static_cast<int>(lo | (hi << 4U)) - 32;
+      const float scale =
+          row_live ? (__half2float(d_h) * static_cast<float>(ls)) * 64.0F : 0.0F;
+      own_scale =
+          __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, 0.0F));
+    } else {
       // The first four scale/min bytes live in y/z; the others' low nibbles
       // share w, their high two bits reuse those y/z bytes.
       const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
@@ -1419,53 +1447,114 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  const __half2 magic = __floats2half2_rn(-1024.0F, -1024.0F);
-  const auto compute_stage = [&]<int G>(int sb_index) {
+  const __half2 magic =
+      kIq ? __floats2half2_rn(-18.0F, -18.0F)
+          : __floats2half2_rn(-1024.0F, -1024.0F);
+  const auto compute_stage = [&]<int G>(int /*sb_index*/) {
     const uint4 c = codes[G];
     const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
+    using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
+    if constexpr (kIq) {
+      // Each lane decodes its own 32-element sub-block (sb32 = 2G + f_c):
+      // low nibbles are elements 0..15, high nibbles are elements 16..31.
+      // 0x4C = high byte of 16.0 in FP16 (mantissa step 1/64):
+      // 16 + (q+128)/64 - 18 = q/64.
+      constexpr std::uint32_t kIqHalfMagic = 0x4C4C4C4CU;
+      const __half2 sb = __builtin_bit_cast(__half2, own_scale);
+      const __half2 scale2 = __low2half2(sb);
+      __half2 h_lo[8];
+      __half2 h_hi[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const std::uint32_t q_lo =
+            gufo::hip::Iq4NlLookup4(words[i] & 0x0F0F0F0FU) ^ 0x80808080U;
+        const std::uint32_t q_hi =
+            gufo::hip::Iq4NlLookup4((words[i] >> 4U) & 0x0F0F0F0FU) ^
+            0x80808080U;
+        const std::uint32_t p0 =
+            __builtin_amdgcn_perm(q_lo, kIqHalfMagic, 0x01050004U);
+        const std::uint32_t p1 =
+            __builtin_amdgcn_perm(q_lo, kIqHalfMagic, 0x03070206U);
+        h_lo[2 * i] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2);
+        h_lo[2 * i + 1] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2);
+        const std::uint32_t p2 =
+            __builtin_amdgcn_perm(q_hi, kIqHalfMagic, 0x01050004U);
+        const std::uint32_t p3 =
+            __builtin_amdgcn_perm(q_hi, kIqHalfMagic, 0x03070206U);
+        h_hi[2 * i] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p2), magic), scale2);
+        h_hi[2 * i + 1] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p3), magic), scale2);
+      }
+      v8u own_lo;
+      v8u own_hi;
+      __builtin_memcpy(&own_lo, &h_lo[0], 32);
+      __builtin_memcpy(&own_hi, &h_hi[0], 32);
+#pragma unroll
+      for (int kb = 0; kb < BK; ++kb) {
+        v8u u_lo;
+        v8u u_hi;
+        if constexpr (true) {
+          if (kb == 0) {
+            // Active lanes (f_c == 0) already hold sb32 = 2G.
+            u_lo = own_lo;
+            u_hi = own_hi;
+          } else {
+            // Peer lanes (f_c == 1) hold sb32 = 2G + 1.
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              u_lo[i] = SwapHalves(own_lo[i]);
+              u_hi[i] = SwapHalves(own_hi[i]);
+            }
+          }
+        }
+        const v16h a_lo = __builtin_bit_cast(v16h, u_lo);
+        const v16h a_hi = __builtin_bit_cast(v16h, u_hi);
+#pragma unroll
+        for (int j = 0; j < kTokTiles; ++j) {
+          asm volatile("" ::: "memory");
+          if (j >= live_tok_tiles)
+            continue;
+          const uint4* frag =
+              s_act + ((kb * 4) * kActStride) + (j * 16) + sub_lane;
+          uint4 b[4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q)
+            b[q] = frag[q * kActStride];
+          v16h b_lo;
+          v16h b_hi;
+          __builtin_memcpy(&b_lo, &b[0], 32);
+          __builtin_memcpy(&b_hi, &b[2], 32);
+          acc[j] = Wmma(a_lo, b_lo, acc[j]);
+          acc[j] = Wmma(a_hi, b_hi, acc[j]);
+        }
+      }
+      return;
+    }
     const std::uint32_t peer_scale = SwapHalves(own_scale);
     const std::uint32_t peer_high = kQ5K ? SwapHalves(own_high) : 0U;
 #pragma unroll
     for (int kb = 0; kb < BK; ++kb) {
-      v16h a_lo{};
-      v16h a_hi{};
-      if constexpr (kIq) {
-        const int sub = (sb_index * 16) + G * 4 + kb * 2;
-        gufo::hip::QuantSub16 lo;
-        gufo::hip::QuantSub16 hi;
-        gufo::hip::DecodeQuantSub16(core::GgmlType::kIQ4_XS, w_row, sub, lo);
-        gufo::hip::DecodeQuantSub16(core::GgmlType::kIQ4_XS, w_row, sub + 1,
-                                    hi);
+      const __half2 sb =
+          __builtin_bit_cast(__half2, f_c == kb ? own_scale : peer_scale);
+      const __half2 scale2 = __low2half2(sb);
+      const __half2 bias2 = __high2half2(sb);
+      const std::uint32_t high =
+          kQ5K ? ((f_c == kb ? own_high : peer_high) >> (16U * f_c)) : 0U;
+      __half2 h[8];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          a_lo[i] = row_live ? static_cast<_Float16>(lo.scale * lo.q[i]) : 0;
-          a_hi[i] = row_live ? static_cast<_Float16>(hi.scale * hi.q[i]) : 0;
-        }
-      } else {
-        const __half2 sb =
-            __builtin_bit_cast(__half2, f_c == kb ? own_scale : peer_scale);
-        const __half2 scale2 = __low2half2(sb);
-        const __half2 bias2 = __high2half2(sb);
-        const std::uint32_t high =
-            kQ5K ? ((f_c == kb ? own_high : peer_high) >> (16U * f_c)) : 0U;
-        __half2 h[8];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          std::uint32_t nib = (words[i] >> (4U * kb)) & 0x0F0F0F0FU;
-          if constexpr (kQ5K)
-            nib |= SpreadHighBits((high >> (4 * i)) & 0xFU);
-          CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
-        }
-        using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
-        v8u own;
-        __builtin_memcpy(&own, &h[0], 32);
-        v8u peer;
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          peer[i] = SwapHalves(own[i]);
-        a_lo = __builtin_bit_cast(v16h, own);
-        a_hi = __builtin_bit_cast(v16h, peer);
+      for (int i = 0; i < 4; ++i) {
+        std::uint32_t nib = (words[i] >> (4U * kb)) & 0x0F0F0F0FU;
+        if constexpr (kQ5K)
+          nib |= SpreadHighBits((high >> (4 * i)) & 0xFU);
+        CodesToHalves(nib, magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
       }
+      v8u own;
+      __builtin_memcpy(&own, &h[0], 32);
+      v8u peer;
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        peer[i] = SwapHalves(own[i]);
+      const v16h a_lo = __builtin_bit_cast(v16h, own);
+      const v16h a_hi = __builtin_bit_cast(v16h, peer);
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
         // One token tile's LDS fragments live at a time (a compiler
