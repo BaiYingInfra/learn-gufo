@@ -221,6 +221,31 @@ private:
   bool draft_subset_{false};
   /// Special tokens at the start of every session's draft table.
   std::uint32_t draft_specials_{0};
+  /// MTP: the draft table's on-demand extension groups
+  /// (ModelTraits::DraftExtension) by token ID: the bit of the group holding
+  /// it, and the bits of the groups it triggers.
+  std::vector<std::uint16_t> draft_extension_group_;
+  std::vector<std::uint16_t> draft_extension_widens_;
+  /// DraftVocab's view of the groups.
+  struct DraftExtensionSet {
+    const std::vector<std::uint16_t>* group;
+    const std::vector<std::uint16_t>* widens;
+    [[nodiscard]] std::uint32_t Group(std::int32_t id) const noexcept {
+      return At(*group, id);
+    }
+    [[nodiscard]] std::uint32_t Widens(std::int32_t id) const noexcept {
+      return At(*widens, id);
+    }
+    [[nodiscard]] static std::uint32_t At(
+        const std::vector<std::uint16_t>& bits, std::int32_t id) noexcept {
+      return id >= 0 && static_cast<std::size_t>(id) < bits.size()
+                 ? bits[static_cast<std::size_t>(id)]
+                 : 0;
+    }
+  };
+  [[nodiscard]] DraftExtensionSet draft_extension() const noexcept {
+    return {&draft_extension_group_, &draft_extension_widens_};
+  }
   /// Leading output rows the draft head scores (ModelTraits::DraftVocabPrefix).
   std::uint32_t draft_prefix_;
   /// DFlash2: those special tokens, and whether the drafter has the draft
@@ -445,6 +470,11 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// A greedy drafterless step: verifies the grammar's forced tokens after
+  /// the anchor, at most `cap` rows in all.
+  void AppendForcedSpan(PendingDecode& pending,
+                        const sampling::SamplerState& sampler, bool stop_at_eos,
+                        std::size_t cap);
   /// Appends lossless grammar-implied literal tokens within `grammar_cap`.
   bool AppendGrammarDraft(PendingDecode& pending,
                           const sampling::SamplerState& sampler,
@@ -501,6 +531,8 @@ private:
   speculative::DraftVocab draft_vocab_;
   bool draft_vocab_stale_{false};
   std::vector<std::int32_t> draft_added_;
+  /// Table slots the draft extension duplicates (SyncDraftVocab).
+  std::vector<std::uint32_t> draft_covered_;
   /// After the token history is replaced: the table restarts from it.
   void ForgetDraftVocab() noexcept { draft_vocab_stale_ = true; }
   /// Brings the draft table up to the committed tokens.

@@ -45,6 +45,10 @@ namespace {
 // the tail rows, the widest pass plus the indexer's top-k rows fills a
 // 16,384-row ring.
 constexpr std::uint32_t kWidePrefillChunkTokens = 14208;
+/// Rows an autoregressive session verifies at once: the anchor and the
+/// grammar's forced tokens after it (Session::PrepareDecode). Eight rows
+/// keep the decode-sized graph shapes and the seven rollback rows.
+constexpr std::uint32_t kGrammarVerifyRows = 8;
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
@@ -220,8 +224,9 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
+  const bool dflash = !options.dflash_model_path.empty();
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, error_msg);
+                                         *m->source_, error_msg, dflash);
   if (!m->device_) {
     return nullptr;
   }
@@ -250,16 +255,56 @@ std::shared_ptr<Model> Model::Load(
       m->d2_specials_ = std::move(specials);
       m->d2_subset_ = true;
     } else if (specials.size() < speculative::kDraftVocabExtraRows) {
+      // MTP: a request's table also takes each draft vocabulary extension
+      // group (ModelTraits::DraftExtension) once the request commits one of
+      // the group's triggers.
+      auto extension = options.traits->DraftExtension(
+          *m->tokenizer_, m->draft_prefix_, m->device_->output().rows);
+      if (extension.groups.size() > speculative::kDraftExtensionGroups) {
+        if (error_msg != nullptr)
+          *error_msg = "too many draft extension groups";
+        return nullptr;
+      }
+      const auto vocab = static_cast<std::size_t>(m->device_->output().rows);
+      m->draft_extension_group_.assign(vocab, 0);
+      m->draft_extension_widens_.assign(vocab, 0);
+      std::vector<std::vector<std::int32_t>> groups;
+      for (std::size_t g = 0; g < extension.groups.size(); ++g) {
+        const auto bit = static_cast<std::uint16_t>(1U << g);
+        auto& group = extension.groups[g];
+        for (const auto id : group.triggers)
+          if (id >= 0 && static_cast<std::size_t>(id) < vocab)
+            m->draft_extension_widens_[static_cast<std::size_t>(id)] |= bit;
+        for (const auto id : group.ids) {
+          if (id < 0 || static_cast<std::size_t>(id) >= vocab ||
+              m->draft_extension_group_[static_cast<std::size_t>(id)] != 0) {
+            if (error_msg != nullptr)
+              *error_msg = "draft extension groups must be disjoint";
+            return nullptr;
+          }
+          m->draft_extension_group_[static_cast<std::size_t>(id)] = bit;
+        }
+        groups.push_back(std::move(group.ids));
+      }
       m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
       if (!m->device_->SetDraftVocab(m->draft_prefix_, std::move(specials),
-                                     error_msg))
+                                     std::move(groups), error_msg))
         return nullptr;
       m->draft_subset_ = true;
     }
   }
-  if (!options.dflash_model_path.empty()) {
-    const auto& embd = m->device_->token_embd();
-    const auto& head = m->device_->output();
+  if (dflash) {
+    const auto& embd = m->device_->q8_token_embd();
+    rocm::DeviceTensor head = m->device_->output();
+    if (head.format_state != nullptr) {
+      // The drafter scores Q8_0 head rows: the source's GGUF copy of a head
+      // the kernels read in its own format.
+      ext::qwen::qwen4exp::Tensor copy;
+      if (!m->source_->DraftHead(rocm::ToTensor(head), &copy, error_msg))
+        return nullptr;
+      if (!copy.empty())
+        head = rocm::FromTensor(copy);
+    }
     if (embd.type != core::GgmlType::kQ8_0 ||
         head.type != core::GgmlType::kQ8_0 || head.format_state != nullptr ||
         embd.cols != c.hidden_size || head.cols != c.hidden_size) {
@@ -289,6 +334,12 @@ std::shared_ptr<Model> Model::Load(
                 exec.max_batch, std::uint64_t{options.max_draft_tokens} + 1))
           : 1;
   exec.max_speculative = exec.max_logit_rows;
+  // Without a drafter, sessions still verify grammar forced tokens. Their
+  // snapshots, cache identity and hidden rows keep max_speculative == 1.
+  if (exec.max_logit_rows == 1) {
+    exec.max_logit_rows = std::min(exec.max_batch, kGrammarVerifyRows);
+    exec.max_verify = exec.max_logit_rows;
+  }
   exec.max_context = options.max_context;
   exec.stages = m->stages_.get();
   if (m->dflash_) {
@@ -484,10 +535,9 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
                                         3 * sizeof(std::int32_t)) +
                     64
               : 0;
-  return executor_->SessionBytes(mode, context,
-                                 mode == core::SessionMode::kSpeculative
-                                     ? executor_->max_speculative() - 1
-                                     : 0) +
+  // Rollback rows for the longest verification: drafts in a speculative
+  // session, grammar forced tokens in an autoregressive one.
+  return executor_->SessionBytes(mode, context, executor_->max_verify() - 1) +
          vision +
          (mode == core::SessionMode::kSpeculative && dflash_
               ? dflash_->StateBytes()
@@ -560,9 +610,20 @@ bool Session::SyncDraftVocab(std::string* error_msg) {
   draft_added_.clear();
   draft_vocab_.CatchUp(
       tokens_, [&](std::int32_t token) { return model_->InDraftSubset(token); },
-      &draft_added_);
-  return exec.AppendDraftRows(*session_, first + tabled, draft_added_,
-                              error_msg);
+      model_->draft_extension(), &draft_added_);
+  if (!exec.AppendDraftRows(*session_, first + tabled, draft_added_, error_msg))
+    return false;
+  const auto groups = draft_vocab_.extended();
+  if (groups == exec.DraftTableExtension(*session_))
+    return true;
+  // Tokens the table took before a group's trigger may be that group's rows.
+  // Empty their slots: a sampled proposal must not see a token twice.
+  draft_covered_.clear();
+  const auto rare = draft_vocab_.rare();
+  for (std::size_t i = 0; i < rare.size(); ++i)
+    if ((model_->draft_extension().Group(rare[i]) & groups) != 0)
+      draft_covered_.push_back(first + static_cast<std::uint32_t>(i));
+  return exec.ExtendDraftTable(*session_, groups, draft_covered_, error_msg);
 }
 
 Session::~Session() {
@@ -1277,6 +1338,9 @@ struct Session::PendingDecode {
   std::uint32_t grammar_draft{0};
   /// Grammar draft row budget (identical in isolated and batched execution).
   std::size_t grammar_cap{0};
+  /// An MTP session's backoff step that verifies grammar forced tokens: its
+  /// kept tokens count as AR tokens toward the length controller's retry.
+  bool backoff{false};
   /// Calibrated estimate that every DFlash2 draft survives, when grammar
   /// tokens follow them, and whether the last draft was the drafter's own
   /// choice rather than a grammar literal.
@@ -1483,6 +1547,34 @@ std::size_t Session::D2GrammarRows(PendingDecode& pending,
     }
   }
   return best;
+}
+
+void Session::AppendForcedSpan(PendingDecode& pending,
+                               const sampling::SamplerState& sampler,
+                               bool stop_at_eos, std::size_t cap) {
+  // A step without drafts (an autoregressive session, or MTP backing off)
+  // still verifies the grammar's forced tokens after the anchor in the same
+  // pass. Greedy verification takes the target's own choice at every row,
+  // so the kept tokens are those one-token steps would select; a sampled
+  // request keeps its one-token steps and their draws.
+  // PrepareDecode set the level for one row past a one-row pass (cap 1):
+  // the forced rows stop where one-token decode would take another level.
+  if (!MtpEnabled() && !D2Enabled())
+    cap = model_->executor_->YarnLevelRows(pending.base + 2, cap);
+  if (cap < 2 || !sampler.HasConstraint() ||
+      sampler.config().uses_random_sampling()) {
+    return;
+  }
+  pending.grammar_cap = cap;
+  if (!AppendGrammarDraft(pending, sampler, stop_at_eos, 1))
+    return;
+  // Rows are checked on the host with the sampler's own selection.
+  pending.gpu_greedy = false;
+  pending.gpu_verification = false;
+  pending.backoff = MtpEnabled();
+  const auto rows = pending.chain.size() * model_->VocabSize();
+  if (verify_logits_.size() < rows)
+    verify_logits_.resize(rows);
 }
 
 bool Session::AppendGrammarDraft(PendingDecode& pending,
@@ -1887,6 +1979,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     }
     pending->chain = {anchor};
     pending->base = static_cast<std::uint32_t>(tokens_.size());
+    // A jointly planned batch (batch_drafts) keeps one-row steps where it
+    // chose no drafts. A request without a plan, alone or beside a sampled
+    // peer, may still verify forced tokens, within max_speculative with MTP.
+    if (!batch_drafts)
+      AppendForcedSpan(
+          *pending, sampler, stop_at_eos,
+          std::min<std::size_t>({max_tokens, room, exec.max_verify()}));
     return true;
   }
 
@@ -1996,10 +2095,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   }
   if (allow_subset && !SyncDraftVocab(error_msg))
     return false;
-  pending->draft_subset = allow_subset && model_->draft_subset_ &&
-                          draft_vocab_.Fits(anchor, [&](std::int32_t token) {
-                            return model_->InDraftSubset(token);
-                          });
+  pending->draft_subset =
+      allow_subset && model_->draft_subset_ &&
+      draft_vocab_.Fits(
+          anchor,
+          [&](std::int32_t token) { return model_->InDraftSubset(token); },
+          model_->draft_extension());
   // Wider verification slowed short resumed replies in matched controls.
   // Keep the established costs within two blocks of the remaining budget.
   // Full target rows (for example, active tool constraints) also keep their
@@ -2275,7 +2376,9 @@ bool Session::FinishDecode(const DecodeRequest& request,
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
                 logits_.begin());
   }
-  hidden_base_ = base;
+  // A drafterless session's base follows its last row, as one-token steps
+  // leave it.
+  hidden_base_ = MtpEnabled() || D2Enabled() ? base : base + keep - 1;
   tokens_.insert(tokens_.end(), chain.begin(), chain.begin() + keep);
   result->tokens.assign(chain.begin(), chain.begin() + keep);
   stats_.cycles += 1;
@@ -2314,6 +2417,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
       }
     }
   }
+  for (std::uint32_t i = 0; pending.backoff && i < keep; ++i)
+    draft_length_.ObserveArToken();
   const bool mtp_all = mtp_accepted == mtp_drafts;
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
   // A target stop ends the request; it does not classify the remaining
@@ -2381,7 +2486,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   auto& exec = *model_->executor_;
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
-  if (pending.chain.size() > exec.max_speculative()) {
+  if (pending.chain.size() > exec.max_verify()) {
     // A wide copy (PrepareDecode).
     if (!pending.gpu_verification)
       verify_logits_.resize(std::max(

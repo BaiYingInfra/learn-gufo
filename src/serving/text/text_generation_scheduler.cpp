@@ -157,6 +157,8 @@ struct ScheduledRequest {
   std::size_t last_decode_progress_tokens{0};
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
+  // The scheduler's prefilled token count when it was admitted (aging).
+  std::size_t prefill_mark{0};
   bool decode_due{false};
   bool decode_waits_for_capture{false};
   std::optional<TextRunnerToken> preview_token;
@@ -657,29 +659,21 @@ struct TextGenerationScheduler::Impl {
         scheduler_policy.stall_timeout.count() < 0) {
       throw std::invalid_argument("invalid text scheduler limits");
     }
-    incremental_prefill_supported =
-        runner_pool->runner().Descriptor().capabilities.incremental_prefill;
+    const auto capabilities = runner_pool->runner().Descriptor().capabilities;
+    incremental_prefill_supported = capabilities.incremental_prefill;
     // Leaving the final selected token unexecuted saves a decode step only
     // when no state outlives the request. A retained frontier covers every
     // generated token, as after EOS or a multi-token step, so the next turn
     // continues the same history whether or not this one ran speculatively.
-    skip_final_advance =
-        !runner_pool->runner()
-             .Descriptor()
-             .capabilities.final_token_advance_required &&
-        !runner_pool->runner().Descriptor().capabilities.prefix_reuse;
-    incremental_text_is_exact = runner_pool->runner()
-                                    .Descriptor()
-                                    .capabilities.incremental_text_is_exact;
-    multi_token_decode =
-        runner_pool->runner().Descriptor().capabilities.multi_token_decode;
-    batched_multi_token_decode = runner_pool->runner()
-                                     .Descriptor()
-                                     .capabilities.batched_multi_token_decode;
+    skip_final_advance = !capabilities.final_token_advance_required &&
+                         !capabilities.prefix_reuse;
+    incremental_text_is_exact = capabilities.incremental_text_is_exact;
+    multi_token_decode = capabilities.multi_token_decode;
+    constrained_multi_token_decode =
+        capabilities.constrained_multi_token_decode;
+    batched_multi_token_decode = capabilities.batched_multi_token_decode;
     batched_multi_token_decode_max_width =
-        runner_pool->runner()
-            .Descriptor()
-            .capabilities.batched_multi_token_decode_max_width;
+        capabilities.batched_multi_token_decode_max_width;
     device_lost_requests.reserve(runner_pool->capacity());
     PrepareStructuredOutput(runner_pool->runner());
     worker = std::jthread(
@@ -1729,15 +1723,9 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
-          // The last-served prefill just moved to the back of its round.
-          // Give an arrival its first turn before repeating that work, while
-          // retaining the order of peers that have already been waiting.
-          auto next = prefilling.end();
-          if (!prefilling.empty() &&
-              prefilling.back()->id == last_prefill_request_id) {
-            --next;
-          }
-          prefilling.insert(next, std::move(request));
+          // The policy picks the order; it ages from here.
+          request->prefill_mark = prefilled_tokens;
+          prefilling.push_back(std::move(request));
         }
       } catch (...) {
         CompleteFailure(request, std::current_exception());
@@ -1757,7 +1745,6 @@ struct TextGenerationScheduler::Impl {
 
       request->phase.store(TextRequestPhase::kPrefilling,
                            std::memory_order_release);
-      last_prefill_request_id = request->id;
       const std::size_t budget =
           work.max_tokens.value_or(request->runner_request.prompt_tokens());
       if ((decoder_runnable || runner_pool->capacity() > 1) &&
@@ -1791,6 +1778,7 @@ struct TextGenerationScheduler::Impl {
       request->live_prefill_tokens.store(request->result.prefill_tokens,
                                          std::memory_order_relaxed);
       Metrics().prompt_tokens.Add(step.consumed_tokens);
+      prefilled_tokens += step.consumed_tokens;
       ++request->result.prefill_chunks;
       request->result.max_prefill_chunk_tokens = std::max(
           request->result.max_prefill_chunk_tokens, step.consumed_tokens);
@@ -1842,10 +1830,16 @@ struct TextGenerationScheduler::Impl {
       // Snapshot capture and work for other requests are outside this step.
       return Clock::now();
     }
+    // A multi-token step that then waited for its prompt snapshot may have
+    // published a previewed token or stop already (PrepareFirstSnapshot).
+    if (request->preview_stops && !PrepareFirstSnapshot(request))
+      return std::nullopt;
     request->phase.store(TextRequestPhase::kDecoding,
                          std::memory_order_release);
     const auto decode_start = Clock::now();
     const auto selection = request->runner_request.SelectNext();
+    if (request->preview_token && request->preview_token != selection.token)
+      throw std::runtime_error("first-token preview disagrees with decoding");
     if (selection.stop) {
       PublishTerminalLogprobs(request, selection.logprobs);
       request->result.decode_ms +=
@@ -1855,7 +1849,7 @@ struct TextGenerationScheduler::Impl {
       return std::nullopt;
     }
 
-    if (!PublishSelection(request, selection)) {
+    if (!PublishDecodedSelection(request, selection)) {
       return std::nullopt;
     }
     request->result.decode_ms +=
@@ -1989,7 +1983,8 @@ struct TextGenerationScheduler::Impl {
 
   void StepDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
-    if (multi_token_decode) {
+    if (multi_token_decode || (constrained_multi_token_decode &&
+                               request->runner_request.greedy_constrained())) {
       // A batched plain advance can defer a published token for snapshot
       // capture. The multi-token step rejects a pending token, so advance it
       // first, as the plain path below does through PrepareDecode.
@@ -2489,14 +2484,7 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = true;
           decoding.push_back(std::move(request));
         } else {
-          // A ready capture has already waited through its peer's turn.
-          // Preserve older waiters, but resume before the last peer repeats.
-          auto next = prefilling->end();
-          if (!prefilling->empty() &&
-              prefilling->back()->id == last_prefill_request_id) {
-            --next;
-          }
-          prefilling->insert(next, std::move(request));
+          prefilling->push_back(std::move(request));
         }
       }
     }
@@ -2745,7 +2733,10 @@ struct TextGenerationScheduler::Impl {
         prefilling_view.push_back(
             {.remaining_tokens = request->runner_request.prompt_tokens() -
                                  request->runner_request.prefill_position(),
-             .position = request->runner_request.prefill_position()});
+             .position = request->runner_request.prefill_position(),
+             .waited_tokens = prefilled_tokens - request->prefill_mark -
+                              request->result.prefill_tokens,
+             .arrival = request->id});
       decoding_view.clear();
       for (const auto& request : decoding)
         decoding_view.push_back({.due = request->decode_due,
@@ -2818,6 +2809,7 @@ struct TextGenerationScheduler::Impl {
   bool skip_final_advance{false};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
+  bool constrained_multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t batched_multi_token_decode_max_width{0};
   mutable std::mutex queue_mutex;
@@ -2831,7 +2823,8 @@ struct TextGenerationScheduler::Impl {
           TextGenerationErrorCode::kDeviceLost, kDeviceLostMessage));
   std::vector<std::shared_ptr<ScheduledRequest>> device_lost_requests;
   std::size_t consecutive_active_prefill_chunks{0};
-  std::uint64_t last_prefill_request_id{0};
+  // Prompt tokens prefilled since startup; prompts age by others' share.
+  std::size_t prefilled_tokens{0};
   std::atomic<std::uint64_t> next_request_id{1};
   // Written by the scheduler thread and read by the stall monitor. `progress`
   // advances when a request is admitted, a work unit starts, a pending
@@ -3183,8 +3176,13 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
   request->deadline = metadata.deadline;
   if (!request->deadline.has_value() &&
       impl_->scheduler_policy.request_timeout.count() > 0) {
+    const auto timeout = impl_->scheduler_policy.request_timeout;
+    const auto remaining = Clock::time_point::max() - request->request_start;
     request->deadline =
-        request->request_start + impl_->scheduler_policy.request_timeout;
+        timeout >
+                std::chrono::duration_cast<std::chrono::milliseconds>(remaining)
+            ? Clock::time_point::max()
+            : request->request_start + timeout;
   }
   request->max_output_bytes =
       impl_->scheduler_policy.max_output_bytes_per_request;

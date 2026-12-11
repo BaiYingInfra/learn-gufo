@@ -209,11 +209,16 @@ private:
     float* target_hidden{nullptr};  ///< last max_speculative trunk rows
     std::uint32_t position{0};
     bool residual_valid{false};
-    /// The request's draft table (draft_vocab.hpp):
-    /// speculative::kDraftVocabExtraRows output() rows and their token IDs, -1
-    /// for an empty slot.
+    /// The request's draft table (draft_vocab.hpp): its own
+    /// DeviceModel::draft_table_rows() output() rows, and the token IDs of
+    /// those and of the shared extension rows, -1 for an empty slot. Drafts
+    /// score `draft_table_rows`: the own rows, plus the rows of the extension
+    /// groups it holds (Executor::ExtendDraftTable).
     std::uint8_t* draft_rows{nullptr};
     std::int32_t* draft_ids{nullptr};
+    std::uint32_t draft_table_rows{0};
+    /// The extension groups the table holds, one bit each.
+    std::uint32_t draft_extension{0};
   };
 
   mutable bool cancelled_{false};
@@ -316,6 +321,10 @@ public:
   /// keys are re-rotated when the factor changes.
   [[nodiscard]] bool DynamicYarn() const noexcept { return dynamic_yarn_; }
   [[nodiscard]] float YarnLevelFor(std::size_t end_position) const noexcept;
+  /// Rows, at most `cap`, from YarnLevelFor(end) on that keep its level
+  /// (DynamicYarnLevelRows); `cap` without dynamic YaRN.
+  [[nodiscard]] std::size_t YarnLevelRows(std::size_t end,
+                                          std::size_t cap) const noexcept;
   [[nodiscard]] float YarnFactor(const Session& s) const noexcept {
     return s.yarn_factor_;
   }
@@ -344,6 +353,11 @@ public:
     std::uint32_t max_logit_rows{1};
     /// Longest speculative batch; bounds the recurrent snapshot storage.
     std::uint32_t max_speculative{1};
+    /// Longest kVerify batch, at least max_speculative and at most
+    /// max_logit_rows; zero means max_speculative. An autoregressive session
+    /// verifies grammar forced tokens (Session::PrepareDecode) in batches of
+    /// up to this many rows; its snapshots keep no hidden rows for them.
+    std::uint32_t max_verify{0};
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
@@ -622,9 +636,22 @@ public:
   [[nodiscard]] bool AppendDraftRows(Session& session, std::uint32_t first,
                                      std::span<const std::int32_t> ids,
                                      std::string* error_msg) const;
-  /// Empties the session's draft table from slot `first` on.
+  /// Empties the session's draft table from slot `first` on, and drops its
+  /// extension.
   [[nodiscard]] bool ClearDraftRows(Session& session, std::uint32_t first,
                                     std::string* error_msg) const;
+  /// Sets the session's draft table extension to the shared
+  /// DeviceModel::draft_extension() groups whose bits are in `groups`; a
+  /// no-op when it holds them already. The table slots in `covered` hold
+  /// tokens of those groups; they are emptied, so no token is proposed from
+  /// two rows (a sampled proposal's candidates must be distinct). Enqueued on
+  /// stream(); never during graph capture.
+  [[nodiscard]] bool ExtendDraftTable(Session& session, std::uint32_t groups,
+                                      std::span<const std::uint32_t> covered,
+                                      std::string* error_msg) const;
+  /// The extension groups the session's draft table holds, one bit each.
+  [[nodiscard]] std::uint32_t DraftTableExtension(
+      const Session& session) const noexcept;
   /// Runs independent short predictor chains with shared projections and
   /// private attention caches, positions and carried hidden states.
   [[nodiscard]] bool MtpForwardBatch(std::span<const MtpBatchItem> items,
@@ -731,6 +758,9 @@ public:
   void ReleaseWidePasses() const;
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
+  }
+  [[nodiscard]] std::uint32_t max_verify() const noexcept {
+    return options_.max_verify;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
   /// The heads of every trunk layer (see DeviceModel).
@@ -949,9 +979,14 @@ private:
     return requested && !model_->draft_output().empty() &&
            session.mtp_.draft_rows != nullptr;
   }
-  /// The session's draft table as a weight of speculative::kDraftVocabExtraRows
-  /// rows.
+  /// The session's own draft table rows as a weight
+  /// (DeviceModel::draft_table_rows() rows).
   DeviceTensor DraftTable(const Session& session) const noexcept;
+  /// Logits of the session's draft table: its own rows with empty slots at
+  /// -infinity, then the rows of the shared DeviceModel::draft_extension()
+  /// groups it holds, in group order; draft_table_rows values in all.
+  bool DraftTableLogits(const Session& session, const float* x, float* logits,
+                        std::string* error_msg) const;
   /// Small-head draft logits: prefix rows, then the table rows with empty
   /// slots at -infinity.
   /// With `sketch` (a greedy draft: only its argmax and confidence are

@@ -233,6 +233,8 @@ struct FakeControl {
   std::atomic<std::size_t> invalidations{0};
   std::atomic<std::size_t> states_created{0};
   bool structured_output{false};
+  // Constraint vocabulary pieces replacing a token's one-byte default.
+  std::map<std::uint32_t, std::string> constraint_pieces;
   bool vocabulary_failure{false};
   std::atomic<std::size_t> vocabulary_builds{0};
   std::atomic<std::size_t> decode_calls{0};
@@ -248,10 +250,12 @@ struct FakeControl {
   bool incremental_text_is_exact{false};
   bool accepts_prompt_context{false};
   bool multi_token_decode{false};
+  bool constrained_multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t actual_batch_width{4};
   bool prefix_reuse{true};
   bool preview_first_token{false};
+  std::atomic<unsigned> previews{0};
   std::optional<gufo::ext::TextSchedulingProfile> scheduling;
   // Without `scheduling`, an unsplit profile of this many pass tokens, the
   // scheduler's prompt unit: passes beside decoders take one unit.
@@ -449,6 +453,8 @@ public:
                     control_->batched_multi_token_decode,
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse && control_->Retains(),
+                .constrained_multi_token_decode =
+                    control_->constrained_multi_token_decode,
             },
         .sampling_defaults = control_->sampling_defaults,
         .sampling_preset = control_->sampling_preset,
@@ -518,9 +524,12 @@ public:
       throw std::runtime_error("vocabulary build failed");
     control_->vocabulary_builds.fetch_add(1, std::memory_order_relaxed);
     return std::make_shared<gufo::sampling::ConstraintVocabulary>(
-        256, [](std::uint32_t id) {
+        256, [&pieces = control_->constraint_pieces](std::uint32_t id) {
+          const auto found = pieces.find(id);
           return gufo::sampling::ConstraintVocabulary::Piece{
-              std::string(1, static_cast<char>(id)), false};
+              found != pieces.end() ? found->second
+                                    : std::string(1, static_cast<char>(id)),
+              false};
         });
   }
 
@@ -693,6 +702,7 @@ public:
       gufo::sampling::SamplerState& sampler) const override {
     if (!control_->preview_first_token)
       return std::nullopt;
+    control_->previews.fetch_add(1);
     return SelectNext(state, sampler);
   }
 
@@ -748,13 +758,18 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       gufo::sampling::SamplerState& sampler) const override {
-    if (!control_->multi_token_decode) {
+    if (!control_->multi_token_decode &&
+        !control_->constrained_multi_token_decode) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
     auto& fake = RequireFakeState(state);
     if (!fake.frontier.has_value()) {
       throw std::logic_error("scheduler fake has no multi-token frontier");
     }
+    if (!control_->multi_token_decode &&
+        (!sampler.HasConstraint() || sampler.config().uses_random_sampling()))
+      throw std::logic_error(
+          "host sent an unconstrained request to DecodeStep");
     const std::size_t count = std::min<std::size_t>(max_tokens, 3);
     TextDecodeStep step;
     step.selections.reserve(count);
@@ -1361,6 +1376,125 @@ void TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse() {
          "runner-disabled prefix reuse cannot retain speculative state");
 }
 
+// #1774: a runner without multi-token decode takes multi-token steps only for
+// greedy constrained requests decoding alone; others keep one-token steps.
+void TestConstrainedMultiTokenDecodeRoutesGreedyConstrainedRequests() {
+  auto control = std::make_shared<FakeControl>();
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  // The fake decodes 100, 101, ... after prompt {1}: spell "{}".
+  control->constraint_pieces = {{100, "{"}, {101, "}"}};
+  auto scheduler = MakeScheduler(control, 1);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  const auto greedy = scheduler->Submit({1}, 2, constrained).Wait();
+  Expect(greedy.tokens == ExpectedTokens(1, 2),
+         "constrained multi-token steps keep the trajectory");
+  Expect(greedy.draft_rounds == 1,
+         "a greedy constrained request decodes through DecodeStep");
+
+  const auto plain = scheduler->Submit({1}, 2, 0.0F).Wait();
+  Expect(plain.tokens == ExpectedTokens(1, 2) && plain.draft_rounds == 0,
+         "an unconstrained request keeps one-token steps");
+
+  auto sampled = constrained;
+  sampled.temperature = 0.7F;
+  sampled.seed = 3;
+  const auto drawn = scheduler->Submit({1}, 2, sampled).Wait();
+  Expect(drawn.tokens == ExpectedTokens(1, 2) && drawn.draft_rounds == 0,
+         "a sampled constrained request keeps one-token steps");
+}
+
+// Constrained requests' multi-token steps publish their previewed first
+// tokens, then wait for their prompt snapshots; the plain batched step that
+// resumes them together advances those tokens without publishing them again.
+void TestPreviewedTokensJoinPlainBatch() {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  control->preview_first_token = true;
+  control->supports_batched_advance = true;
+  control->constraint_pieces = {{100, "{"}, {101, "}"}, {200, "{"}, {201, "}"}};
+  // Both complete-prompt captures (after the previews) wait for the test.
+  std::counting_semaphore<2> entered(0), release(0);
+  std::atomic<unsigned> held{0};
+  control->snapshot_callback = [&] {
+    if (control->previews.load() != 0 && held.fetch_add(1) < 2) {
+      entered.release();
+      release.acquire();
+    }
+  };
+  auto scheduler = MakeScheduler(control, 2, 2);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  auto a = scheduler->Submit({1, 10}, 2, constrained);
+  auto b = scheduler->Submit({2, 20}, 2, constrained);
+  Expect(entered.try_acquire_for(kTestTimeout) &&
+             entered.try_acquire_for(kTestTimeout),
+         "both captures start after their previews");
+  release.release(2);
+  const auto ra = a.Wait();
+  const auto rb = b.Wait();
+  Expect(ra.tokens == ExpectedTokens(1, 2) && rb.tokens == ExpectedTokens(2, 2),
+         "each previewed token is published once");
+}
+
+// As above, with a previewed stop: the preview already published its terminal
+// logprobs, so the plain batch completes the request without publishing them
+// again.
+void TestPreviewedStopsJoinPlainBatch() {
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->structured_output = true;
+  control->constrained_multi_token_decode = true;
+  control->preview_first_token = true;
+  control->supports_batched_advance = true;
+  control->stop_after = 0;
+  std::counting_semaphore<2> entered(0), release(0);
+  std::atomic<unsigned> held{0};
+  control->snapshot_callback = [&] {
+    if (control->previews.load() != 0 && held.fetch_add(1) < 2) {
+      entered.release();
+      release.acquire();
+    }
+  };
+  auto scheduler = MakeScheduler(control, 2, 2);
+  gufo::sampling::SamplingConfig constrained;
+  constrained.logprobs = 2;
+  constrained.constraint = scheduler->runner().BindConstraint(
+      gufo::sampling::JsonConstraint::Compile(
+          gufo::json::parse(
+              R"({"type":"object","properties":{},"additionalProperties":false})"),
+          false));
+
+  auto a = scheduler->Submit({1, 10}, 2, constrained);
+  auto b = scheduler->Submit({2, 20}, 2, constrained);
+  Expect(entered.try_acquire_for(kTestTimeout) &&
+             entered.try_acquire_for(kTestTimeout),
+         "both captures start after their previewed stops");
+  release.release(2);
+  const auto ra = a.Wait();
+  const auto rb = b.Wait();
+  Expect(ra.tokens.empty() && rb.tokens.empty() &&
+             ra.finish_reason == Finish::kStop &&
+             rb.finish_reason == Finish::kStop,
+         "previewed stops end their requests");
+  Expect(ra.logprobs.size() == 1 && rb.logprobs.size() == 1,
+         "each previewed stop publishes its terminal logprobs once");
+}
+
 void TestRequestTotalsDoNotNeedAConsumer() {
   namespace metrics = gufo::server::testing;
   const auto wait_terminal =
@@ -1744,7 +1878,7 @@ void TestArrivalDoesNotWaitForAnotherLongChunk() {
   }
 }
 
-void TestLongPrefillsKeepWideFairTurns() {
+void TestEqualLongPrefillsGoInArrivalOrder() {
   auto control = std::make_shared<FakeControl>();
   control->prefill_capacity = 4;
   control->block_prefill_label = 1;
@@ -1757,16 +1891,46 @@ void TestLongPrefillsKeepWideFairTurns() {
   control->ReleasePrefill();
   Expect(first.Wait().tokens == ExpectedTokens(1, 2) &&
              second.Wait().tokens == ExpectedTokens(2, 2),
-         "interleaved prefills preserve both outputs");
+         "ordered prefills preserve both outputs");
   const auto events = control->Events();
-  const auto a = EventIndex(events, EventKind::kPrefill, 1, 1);
-  const auto b = EventIndex(events, EventKind::kPrefill, 2);
-  const auto next_b = EventIndex(events, EventKind::kPrefill, 2, 1);
-  Expect(b < a && a < next_b,
-         "the newcomer gets one turn, then the older prefill progresses");
-  Expect(
-      events[a].count == 4 && events[b].count == 4 && events[next_b].count == 4,
-      "long waiting prefills keep wide chunks before any decoder is ready");
+  std::size_t last_first = 0;
+  for (std::size_t index = 0; index < events.size(); ++index)
+    if (events[index].kind == EventKind::kPrefill && events[index].label == 1)
+      last_first = index;
+  Expect(last_first < EventIndex(events, EventKind::kPrefill, 2),
+         "the older prompt, now the shorter, finishes before the newcomer");
+  Expect(events[EventIndex(events, EventKind::kPrefill, 1, 1)].count == 4,
+         "a waiting long prefill keeps wide chunks before a decoder is ready");
+}
+
+void TestLongPrefillAgesPastShorterArrivals() {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_capacity = 8;
+  control->block_prefill_label = 1;
+  auto scheduler =
+      MakeScheduler(control, 2, 2, {.max_pending_requests_per_client = 16});
+  const auto prompt = [](TextRunnerToken label, std::size_t tokens) {
+    std::vector<TextRunnerToken> tokens_of(tokens, 7);
+    tokens_of.front() = label;
+    return tokens_of;
+  };
+  auto long_request = scheduler->Submit(prompt(1, 10), 1, 0.0F);
+  control->WaitForPrefill(1);
+  // Shorter prompts keep arriving: each takes the free session as the one
+  // before it ends, and each is shorter than the long prompt's remaining 8.
+  std::vector<TextGenerationScheduler::Request> shorter;
+  for (TextRunnerToken label = 2; label <= 7; ++label)
+    shorter.push_back(scheduler->Submit(prompt(label, 5), 1, 0.0F));
+  control->ReleasePrefill();
+  Expect(long_request.Wait().tokens.size() == 1, "the long prompt completes");
+  for (auto& request : shorter)
+    Expect(request.Wait().tokens.size() == 1, "every shorter prompt completes");
+  const auto events = control->Events();
+  // Four of them prefill 20 tokens, twice its remaining 8: it goes next.
+  const auto resumed = EventIndex(events, EventKind::kPrefill, 1, 1);
+  Expect(EventIndex(events, EventKind::kPrefill, 5) < resumed &&
+             resumed < EventIndex(events, EventKind::kPrefill, 6),
+         "a long prompt ages past a stream of shorter ones");
 }
 
 void TestShortArrivalBehindWaitingPrefill() {
@@ -1786,12 +1950,12 @@ void TestShortArrivalBehindWaitingPrefill() {
          "three independent requests preserve their outputs");
   const auto events = control->Events();
   const auto second_start = EventIndex(events, EventKind::kPrefill, 2);
-  Expect(events[second_start].count == 2,
-         "a long peer gets bounded work ahead of a waiting short request");
-  Expect(second_start < EventIndex(events, EventKind::kPrefill, 3) &&
+  Expect(EventIndex(events, EventKind::kPrefill, 3) < second_start &&
              EventIndex(events, EventKind::kAdvance, 3) <
                  EventIndex(events, EventKind::kPrefill, 1, 1),
-         "the short newcomer gets its first token without repeating the round");
+         "the short newcomer prefills first and gets its first token");
+  Expect(second_start < EventIndex(events, EventKind::kPrefill, 1, 1),
+         "the shorter remaining prompt goes before the older, longer one");
 }
 
 void TestDecodeActivePrefillIsBounded(bool multi_token, bool batched) {
@@ -4537,7 +4701,8 @@ void TestSharedStateWaitsInOrder() {
   };
   Expect(prefill(12) > std::min(advance(10), advance(11)),
          "the third long prompt waits until an earlier one ends");
-  Expect(prefill(13) > prefill(12),
+  // Admitted together, the short one then prefills first.
+  Expect(prefill(13) > std::min(advance(10), advance(11)),
          "a short prompt does not pass the waiting long one");
   const auto after = scheduler->SharedStateSnapshot();
   Expect(after && after->waits >= 2 && after->preemptions == 0,
@@ -4970,6 +5135,9 @@ int main() {
   TestHeldTextEndsTheReply();
   TestGenerationTraceRecordsPromptAndOutput();
   TestMultiTokenDecodePublishesDraftMetricsAndDisablesPrefixReuse();
+  TestConstrainedMultiTokenDecodeRoutesGreedyConstrainedRequests();
+  TestPreviewedTokensJoinPlainBatch();
+  TestPreviewedStopsJoinPlainBatch();
   TestRequestTotalsDoNotNeedAConsumer();
   TestMultiTokenRunnerCanSwitchToBatchedExecution();
   TestModelOwnedBatchMetrics();
@@ -4980,7 +5148,8 @@ int main() {
   TestBatchDeviceLossFailsSuccessfulPeers();
   TestMultiResidentPrefillUsesBoundedWorkUnits();
   TestArrivalDoesNotWaitForAnotherLongChunk();
-  TestLongPrefillsKeepWideFairTurns();
+  TestEqualLongPrefillsGoInArrivalOrder();
+  TestLongPrefillAgesPastShorterArrivals();
   TestShortArrivalBehindWaitingPrefill();
   for (const bool multi_token : {false, true}) {
     for (const bool batched : {false, true}) {
@@ -5014,6 +5183,13 @@ int main() {
   TestPromptAdmissionTracksLiveHeadroom();
   TestPromptAdmissionRollsBackFailedEnqueue();
   TestPendingClientsAreRoundRobinAndIndividuallyBounded();
+  {
+    TextSchedulerPolicy policy;
+    policy.request_timeout = std::chrono::milliseconds::max();
+    auto scheduler =
+        MakeScheduler(std::make_shared<FakeControl>(), 1, 0, policy);
+    (void)scheduler->Submit({1}, 1, 0.0F).Wait();
+  }
   TestExpiredQueuedRequestNeverConsumesState();
   TestSlowConsumerOutputIsBoundedAndReclaimed();
   TestCompletedAbandonedStreamReleasesOutputBudget();

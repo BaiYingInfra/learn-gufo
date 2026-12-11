@@ -142,8 +142,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
   }
-  if (n == 0 || n > pass_rows() ||
-      (speculative && n > options_.max_speculative)) {
+  if (n == 0 || n > pass_rows() || (speculative && n > options_.max_verify)) {
     AssignError(error_msg, "token batch is empty or exceeds the batch limit");
     return false;
   }
@@ -623,8 +622,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   } res16_scope{this};
   const bool res16_pass = options_.bf16_prefill_residual && s_.res16 &&
-                          prefill_phase && WidePrefill(n) && wide_mixer_ &&
-                          !prompt_layer_hook_ && !reduce_output_hook_;
+                          prefill_phase && wide_mixer_ && !prompt_layer_hook_ &&
+                          !reduce_output_hook_;
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -645,7 +644,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
     // A layer whose mixed read is a drafter feature keeps its F32 copy.
     const bool half_only =
-        WidePrefill(n) && n <= options_.max_batch && l.linear &&
+        WideProjections(n) && n <= options_.max_batch && l.linear &&
         !(options_.dflash2_mixed && DflashLayer(il)) &&
         DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
         l.ssm_alpha_beta.cols == l.ssm_in.cols;
@@ -661,7 +660,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       CaptureDflash(il, s_.res, s_.mixed, n, prefill_phase, checkpoints);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
-    const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
+    const bool last_attention = prefill_phase && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
                                 checkpoints.empty();
     if (l.linear) {
@@ -1867,7 +1866,8 @@ bool Executor::RestoreSnapshot(Session& session,
 bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
                                     std::string* error_msg) const {
   const auto vocab = config().vocab_size;
-  const auto rows = std::max(options_.max_speculative, wide_rows_);
+  // A drafterless session's grammar verification has up to max_verify rows.
+  const auto rows = std::max(options_.max_verify, wide_rows_);
   if (row >= rows || logits.empty() || logits.size() % vocab != 0 ||
       logits.size() / vocab > rows - row) {
     AssignError(error_msg, "invalid verification row");
@@ -2190,9 +2190,11 @@ bool Executor::MtpForward(Session& session,
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
-  // Captured graphs bake in the head; key on the one this draft reads.
+  // Captured graphs bake in the head; key on the one this draft reads and on
+  // the draft table's extension groups (at most 16, bits 48-63).
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
                       (output.token != nullptr || output.candidates != nullptr);
+  const std::uint32_t extension = subset ? session.mtp_.draft_extension : 0;
   const std::uint64_t key =
       static_cast<std::uint64_t>(n) |
       (static_cast<std::uint64_t>(hidden_row < 0) << 32) |
@@ -2200,7 +2202,7 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{extension} << 48);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
