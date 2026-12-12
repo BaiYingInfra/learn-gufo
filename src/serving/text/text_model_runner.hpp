@@ -22,6 +22,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/continuation_types.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
 namespace gufo::server {
@@ -134,6 +135,9 @@ public:
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
+    /// The sampler has a constraint and draws no random numbers
+    /// (TextRunnerCapabilities::constrained_multi_token_decode).
+    [[nodiscard]] bool greedy_constrained() const noexcept;
     /// The text the runner's pieces hold back (TextModelRunner::HeldText),
     /// counting a selected token not advanced yet.
     [[nodiscard]] std::string HeldText() const;
@@ -233,7 +237,8 @@ public:
       bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
       bool stop_at_eos = true, bool persist = true,
       StateTicket* state = nullptr, const RestoreCopyRunner& run_copies = {},
-      std::uint64_t waited_checkpoint = 0, bool capture = true);
+      std::uint64_t waited_checkpoint = 0, bool capture = true,
+      RequestLora lora = {});
 
   /// Whether sessions share their demand-mapped state (#715): more sessions
   /// are configured at full context than fit at once. Each request then
@@ -293,9 +298,11 @@ public:
   /// the frontier (#1154). Moves `cache_prefix_tokens` with the rewrite, and
   /// image positions through `TextPromptContext::Realigned` (#1539).
   /// `chat_template` allows whitespace the template trimmed from the edges of
-  /// a reply.
+  /// a reply. A non-empty `selection`, an adapter selection's input identity,
+  /// selects frontiers that ran it.
   bool AlignToLiveFrontier(std::vector<TextRunnerToken>& prompt,
                            std::shared_ptr<const TextPromptContext>& context,
+                           const std::vector<std::uint8_t>& selection,
                            std::size_t& cache_prefix_tokens,
                            bool chat_template) const;
 

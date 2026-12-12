@@ -1,8 +1,8 @@
 # Development
 
 How the repository is laid out, how to build and test it, and the conventions
-for adding code. Production targets Linux x86-64 on AMD Strix Halo
-(`gfx1151`); CMake owns compiler flags, dependencies and installation, and Nix
+for adding code. Production targets Linux x86-64 on an AMD RDNA 3.5 integrated
+GPU (`gfx1151` Strix Halo or `gfx1150` Strix Point); CMake owns compiler flags, dependencies and installation, and Nix
 supplies the pinned toolchain. Dependencies and versions are in
 [install](../install.md#build-from-source); repository rules for agents and
 contributors are in [AGENTS.md](../../AGENTS.md).
@@ -75,7 +75,10 @@ cmake --build --preset release --parallel 4
 CMake compiles C and C++ through `ccache` when it is on `PATH`, so reconfigured
 builds and header changes reuse cached objects; the configure log reports either
 `gufo: compiling C and CXX through ...` or `gufo: ccache not found`. HIP kernels
-are not launched through the cache.
+are not launched through the cache unless you configure with
+`-DGUFO_CCACHE_HIP=ON`, as the hosted Linux builds do. ccache sees only the
+host pass of a HIP compile, so `cmake/hip_ccache_device.py` adds the
+preprocessed host pass and each GPU target's device pass to the cache key.
 
 ### Presets
 
@@ -96,7 +99,7 @@ tree) and `qwen-gpu-kernel-oracle`. Definitions live in
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `ENGINE_ENABLE_HIP` | `ON` | Build the gfx1151 HIP backend; only `gfx1151` is accepted |
+| `ENGINE_ENABLE_HIP` | `ON` | Build the RDNA 3.5 HIP backend; `CMAKE_HIP_ARCHITECTURES` lists `gfx1151`, `gfx1150` or both |
 | `BUILD_TESTING` | `OFF` | Build correctness tests |
 | `GUFO_BUILD_TOOLS` | `OFF` | Build kernel benchmarks and tuning executables |
 | `GUFO_ENABLE_WARNINGS` | `ON` | Compiler warnings |

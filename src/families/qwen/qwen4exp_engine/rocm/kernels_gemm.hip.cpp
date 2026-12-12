@@ -1,6 +1,6 @@
-#include "src/families/qwen/hip_common/quant_ops.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/kernels_routed_iq4.hip.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_routed_q8.hip.hpp"
 
 // qwen4exp kernels: the dense, routed and small projections (W8A8, F16, BF16)
@@ -1341,17 +1341,7 @@ __launch_bounds__(256) __global__
     if constexpr (G == 0) {
       const std::uint8_t* blk = w_row + (sb * kBlockBytes);
       if constexpr (kIq) {
-        // IQ4XSBlock is 136 bytes (8-byte aligned): 8-byte header (d, scales_h,
-        // scales_l[4]) followed by 8 x 16-byte sub-block code chunks.
-        const auto* h2 = reinterpret_cast<const uint2*>(blk);
-        raw_header = make_uint4(h2[0].x, h2[0].y, 0u, 0u);
-        const auto* c2 = reinterpret_cast<const uint2*>(blk + 8);
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-          const int idx = ((g * 2) + f_c) * 2;
-          raw_codes[g] =
-              make_uint4(c2[idx].x, c2[idx].y, c2[idx + 1].x, c2[idx + 1].y);
-        }
+        LoadRoutedIq4(blk, f_c, raw_header, raw_codes);
       } else {
         const auto* chunks = reinterpret_cast<const uint4*>(blk);
         constexpr int kCodeChunk = kQ5K ? 3 : 1;
@@ -1390,19 +1380,7 @@ __launch_bounds__(256) __global__
     }
     const int sb32 = (2 * G) + f_c;
     if constexpr (kIq) {
-      // header.x = {d (lo16), scales_h (hi16)}, header.y = scales_l[0..3].
-      // Scale by 64x so small IQ4_XS scales never underflow FP16; the decode
-      // magic 0x4C00 (16.0, step 1/64) divides q by 64 identically.
-      const __half d_h =
-          __builtin_bit_cast(__half, static_cast<std::uint16_t>(header.x));
-      const std::uint32_t scales_h = header.x >> 16U;
-      const std::uint32_t lo = (header.y >> (4U * static_cast<unsigned>(sb32))) & 0x0FU;
-      const std::uint32_t hi = (scales_h >> (2U * static_cast<unsigned>(sb32))) & 0x03U;
-      const int ls = static_cast<int>(lo | (hi << 4U)) - 32;
-      const float scale =
-          row_live ? (__half2float(d_h) * static_cast<float>(ls)) * 64.0F : 0.0F;
-      own_scale =
-          __builtin_bit_cast(std::uint32_t, __floats2half2_rn(scale, 0.0F));
+      own_scale = RoutedIq4Scale(header, sb32, row_live);
     } else {
       // The first four scale/min bytes live in y/z; the others' low nibbles
       // share w, their high two bits reuse those y/z bytes.
@@ -1447,43 +1425,14 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  const __half2 magic =
-      kIq ? __floats2half2_rn(-18.0F, -18.0F)
-          : __floats2half2_rn(-1024.0F, -1024.0F);
+  const __half2 magic = __floats2half2_rn(-1024.0F, -1024.0F);
   const auto compute_stage = [&]<int G>(int /*sb_index*/) {
     const uint4 c = codes[G];
     const std::uint32_t words[4] = {c.x, c.y, c.z, c.w};
     using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
     if constexpr (kIq) {
-      // Each lane decodes its own 32-element sub-block (sb32 = 2G + f_c):
-      // low nibbles are elements 0..15, high nibbles are elements 16..31.
-      // 0x4C = high byte of 16.0 in FP16 (mantissa step 1/64):
-      // 16 + (q+128)/64 - 18 = q/64.
-      constexpr std::uint32_t kIqHalfMagic = 0x4C4C4C4CU;
-      const __half2 sb = __builtin_bit_cast(__half2, own_scale);
-      const __half2 scale2 = __low2half2(sb);
-      __half2 h_lo[8];
-      __half2 h_hi[8];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const std::uint32_t q_lo =
-            gufo::hip::Iq4NlLookup4(words[i] & 0x0F0F0F0FU) ^ 0x80808080U;
-        const std::uint32_t q_hi =
-            gufo::hip::Iq4NlLookup4((words[i] >> 4U) & 0x0F0F0F0FU) ^
-            0x80808080U;
-        const std::uint32_t p0 =
-            __builtin_amdgcn_perm(q_lo, kIqHalfMagic, 0x01050004U);
-        const std::uint32_t p1 =
-            __builtin_amdgcn_perm(q_lo, kIqHalfMagic, 0x03070206U);
-        h_lo[2 * i] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2);
-        h_lo[2 * i + 1] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2);
-        const std::uint32_t p2 =
-            __builtin_amdgcn_perm(q_hi, kIqHalfMagic, 0x01050004U);
-        const std::uint32_t p3 =
-            __builtin_amdgcn_perm(q_hi, kIqHalfMagic, 0x03070206U);
-        h_hi[2 * i] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p2), magic), scale2);
-        h_hi[2 * i + 1] = __hmul2(__hadd2(__builtin_bit_cast(__half2, p3), magic), scale2);
-      }
+      __half2 h_lo[8], h_hi[8];
+      DecodeRoutedIq4(words, own_scale, h_lo, h_hi);
       v8u own_lo;
       v8u own_hi;
       __builtin_memcpy(&own_lo, &h_lo[0], 32);

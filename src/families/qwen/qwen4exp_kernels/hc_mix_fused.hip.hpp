@@ -46,12 +46,13 @@ __device__ __forceinline__ float Materialize(float v) {
 }
 
 /// Lane i receives lane (i ^ offset)'s value, as __shfl_xor(v, offset) does
-/// across a wave32. On gfx1151 it is a DPP row_xmask (offsets below 16) or
-/// v_permlanex16 (16): a register move instead of an LDS crossbar round trip
-/// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
-/// every lane must be active, as the shuffle's callers already require.
+/// across a wave32. On RDNA 3.5 (gfx1151 Strix Halo, gfx1150 Strix Point) it
+/// is a DPP row_xmask (offsets below 16) or v_permlanex16 (16): a register
+/// move instead of an LDS crossbar round trip (ds_bpermute). Only the
+/// transport differs, so reductions stay bitwise; every lane must be active,
+/// as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
+#if defined(__gfx1150__) || defined(__gfx1151__)
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
@@ -797,20 +798,16 @@ __device__ __forceinline__ void LoadQ4KChunk(const Q4KBlock& b, int pair,
   // 144-byte Q4KBlock is 16-byte aligned: 1x 128-bit load for dm+scales,
   // 1x 64-bit load for 8 contiguous weight bytes (16x 4-bit weights).
   const uint4 hdr = *reinterpret_cast<const uint4*>(&b);
-  const uint2 qpair =
-      reinterpret_cast<const uint2*>(b.qs + 32 * pair)[chunk];
+  const uint2 qpair = reinterpret_cast<const uint2*>(b.qs + 32 * pair)[chunk];
   q0 = static_cast<int>(qpair.x);
   q1 = static_cast<int>(qpair.y);
   dm = __builtin_bit_cast(__half2, hdr.x);
   packed_sc = PackQ4KScalesFromHdr(hdr, pair);
 }
 
-__device__ __forceinline__ float AccQ4KChunk(float sum, int q0, int q1,
-                                             __half2 dm,
-                                             std::uint32_t packed_sc, int u0_0,
-                                             int u0_1, int u1_0, int u1_1,
-                                             __half2 ds0, __half2 ds1,
-                                             int chunk) {
+__device__ __forceinline__ float AccQ4KChunk(
+    float sum, int q0, int q1, __half2 dm, std::uint32_t packed_sc, int u0_0,
+    int u0_1, int u1_0, int u1_1, __half2 ds0, __half2 ds1, int chunk) {
   const int v0_lo = q0 & 0x0F0F0F0F;
   const int v1_lo = q1 & 0x0F0F0F0F;
   const int v0_hi = (q0 >> 4) & 0x0F0F0F0F;
@@ -823,9 +820,8 @@ __device__ __forceinline__ float AccQ4KChunk(float sum, int q0, int q1,
   const float sc1 = static_cast<float>((packed_sc >> 8) & 0xFFu);
   const float m0 = static_cast<float>((packed_sc >> 16) & 0xFFu);
   const float m1 = static_cast<float>((packed_sc >> 24) & 0xFFu);
-  const float sumf_d =
-      __low2float(ds0) * (static_cast<float>(dot0) * sc0) +
-      __low2float(ds1) * (static_cast<float>(dot1) * sc1);
+  const float sumf_d = __low2float(ds0) * (static_cast<float>(dot0) * sc0) +
+                       __low2float(ds1) * (static_cast<float>(dot1) * sc1);
   const float sumf_m =
       chunk == 0 ? (__high2float(ds0) * m0 + __high2float(ds1) * m1) : 0.0f;
   const float2 dmf = __half22float2(dm);
@@ -1103,9 +1099,9 @@ __launch_bounds__(kThreads) __global__
         const int r = (g0 + g) * 2 + half_wave;
 #pragma unroll
         for (int t = 0; t < kTokens; ++t) {
-          const float acc = AccQ4KChunk(0.0f, q0[g], q1[g], dm[g], psc[g],
-                                        u0_0[t], u0_1[t], u1_0[t], u1_1[t],
-                                        ds0[t], ds1[t], chunk);
+          const float acc =
+              AccQ4KChunk(0.0f, q0[g], q1[g], dm[g], psc[g], u0_0[t], u0_1[t],
+                          u1_0[t], u1_1[t], ds0[t], ds1[t], chunk);
           const float value = HalfWaveSum(acc);
           if ((lane & 15) == 0) {
             gate_s[t][s][e0 + r] = value;
