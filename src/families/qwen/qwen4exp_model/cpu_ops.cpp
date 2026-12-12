@@ -5,6 +5,10 @@
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <vector>
 
+#ifdef GUFO_GB10
+void GufoQ8(const void*, const float*, float*, int, int);
+#endif
+
 namespace gufo::models::qwen4exp::cpu {
 namespace {
 
@@ -65,6 +69,9 @@ void DequantizeRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
     case GgmlType::kQ5_1:
       DequantizeQ5_1(src, out, k);
       break;
+    case GgmlType::kIQ4_XS:
+      gufo::quant::DequantizeIQ4_XS(src, out, k);
+      break;
     case GgmlType::kIQ4_NL:
       gufo::quant::DequantizeIQ4_NL(src, out, k);
       break;
@@ -96,6 +103,14 @@ float DotRow(const TensorRef& t, std::uint64_t e, std::uint64_t row,
 
 void MatVec(const TensorRef& t, std::uint64_t e, std::span<const float> x,
             std::span<float> y) {
+#ifdef GUFO_GB10
+  if (t.type == GgmlType::kQ8_0 && t.cols % 32 == 0 && t.rows >= 32 &&
+      t.rows <= INT32_MAX && t.cols <= INT32_MAX) {
+    GufoQ8(t.Expert(e), x.data(), y.data(), static_cast<int>(t.cols),
+           static_cast<int>(t.rows));
+    return;
+  }
+#endif
   const auto rows = static_cast<std::int64_t>(t.rows);
 #pragma omp parallel
   {
